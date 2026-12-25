@@ -1,0 +1,603 @@
+import re
+import sys
+import unittest
+from datetime import datetime, timezone
+from io import BytesIO
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import Mock, patch
+from zipfile import ZipFile
+
+from fastapi import HTTPException
+from fastapi.testclient import TestClient
+from bson import ObjectId
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+import backend.app.main as web
+from backend.app.api import auth as auth_routes
+from backend.app.api import chat as chat_routes
+from backend.app.api import documents as document_routes
+from backend.app.api import health as health_routes
+from backend.app.api import ingestion as ingestion_routes
+from backend.app.dependencies import current_user
+from backend.app.security import create_access_token, hash_password, verify_password
+
+
+class FakeCollection:
+    def __init__(self, user=None, results=None):
+        self.user = user
+        self.results = results or []
+        self.updated = None
+        self.inserted = None
+
+    def find_one(self, query=None, projection=None):
+        self.last_query = (query, projection)
+        if self.user is not None:
+            return self.user
+        return next((item for item in self.results if matches_query(item, query or {})), None)
+
+    def insert_one(self, document):
+        self.inserted = document
+        return Mock(inserted_id=document.get("_id"))
+
+    def update_one(self, filter_query, update):
+        self.updated = (filter_query, update)
+        return Mock(modified_count=1)
+
+    def find(self, query=None, projection=None):
+        self.last_query = (query, projection)
+        return FakeCursor(
+            [item for item in self.results if matches_query(item, query or {})]
+        )
+
+
+class FakeCursor:
+    def __init__(self, results):
+        self.results = results
+
+    def sort(self, *_args):
+        return self
+
+    def limit(self, *_args):
+        return self
+
+    def __iter__(self):
+        return iter(self.results)
+
+
+class FakeDatabase:
+    def __init__(self, user=None, documents=None):
+        self.users = FakeCollection(user=user)
+        self.documents = FakeCollection(results=documents)
+
+
+def matches_query(document, query):
+    for key, expected in query.items():
+        if key == "$and":
+            if not all(matches_query(document, part) for part in expected):
+                return False
+        elif key == "$or":
+            if not any(matches_query(document, part) for part in expected):
+                return False
+        elif isinstance(expected, dict) and "$exists" in expected:
+            if (key in document) != expected["$exists"]:
+                return False
+        elif isinstance(expected, dict) and "$ne" in expected:
+            if document.get(key) == expected["$ne"]:
+                return False
+        elif isinstance(expected, dict) and "$in" in expected:
+            if document.get(key) not in expected["$in"]:
+                return False
+        elif isinstance(expected, dict) and "$regex" in expected:
+            if not re.match(expected["$regex"], document.get(key, "")):
+                return False
+        elif document.get(key) != expected:
+            return False
+    return True
+
+
+class WebApiTests(unittest.TestCase):
+    def setUp(self):
+        self.client = TestClient(web.app)
+        self.client.__enter__()
+        self.addCleanup(self.client.__exit__, None, None, None)
+
+    def tearDown(self):
+        web.app.dependency_overrides.clear()
+
+    def test_password_hash_verifies_only_the_original_password(self):
+        password_hash = hash_password("a-long-password-for-tests")
+
+        self.assertTrue(verify_password("a-long-password-for-tests", password_hash))
+        self.assertFalse(verify_password("incorrect-password", password_hash))
+
+    def test_filename_validation_removes_client_supplied_path(self):
+        self.assertEqual(document_routes.safe_filename(r"..\private\handbook.TXT"), "handbook.TXT")
+
+    def test_upload_validation_rejects_bad_docx_and_binary_text(self):
+        with self.assertRaisesRegex(HTTPException, "DOCX file is invalid"):
+            document_routes.validate_document("bad.docx", b"not a zip file")
+        with self.assertRaisesRegex(HTTPException, "binary data"):
+            document_routes.validate_document("bad.txt", b"policy\x00data")
+
+    def test_employee_document_list_is_scoped_to_the_selected_hub(self):
+        employee_id = ObjectId()
+        employee = {
+            "_id": employee_id,
+            "name": "Employee",
+            "email": "employee@example.test",
+            "role": "employee",
+        }
+        uploaded_at = datetime.now(timezone.utc)
+        documents = [
+            {
+                "_id": ObjectId(),
+                "filename": "private.txt",
+                "file_type": "txt",
+                "file_size_bytes": 10,
+                "upload_status": "uploaded",
+                "ingestion_status": "pending",
+                "version": 1,
+                "uploaded_at": uploaded_at,
+                "hub_scope": "personal",
+                "owner_user_id": employee_id,
+            },
+            {
+                "_id": ObjectId(),
+                "filename": "another-users.txt",
+                "file_type": "txt",
+                "file_size_bytes": 10,
+                "upload_status": "uploaded",
+                "ingestion_status": "pending",
+                "version": 1,
+                "uploaded_at": uploaded_at,
+                "hub_scope": "personal",
+                "owner_user_id": ObjectId(),
+            },
+            {
+                "_id": ObjectId(),
+                "filename": "university.txt",
+                "file_type": "txt",
+                "file_size_bytes": 10,
+                "upload_status": "uploaded",
+                "ingestion_status": "pending",
+                "version": 1,
+                "uploaded_at": uploaded_at,
+                "hub_scope": "university",
+                "owner_user_id": None,
+                "s3_key": "university-data-hub/campus.pdf",
+            },
+            {
+                "_id": ObjectId(),
+                "filename": "old-university.txt",
+                "file_type": "txt",
+                "file_size_bytes": 10,
+                "upload_status": "uploaded",
+                "ingestion_status": "pending",
+                "version": 1,
+                "uploaded_at": uploaded_at,
+                "hub_scope": "university",
+                "owner_user_id": None,
+                "s3_key": "university/documents/old/v1/old-university.txt",
+            },
+        ]
+        database = FakeDatabase(documents=documents)
+        web.app.dependency_overrides[current_user] = lambda: employee
+
+        with patch.object(document_routes, "get_database", return_value=database):
+            personal = self.client.get("/api/v1/documents?hub=personal")
+            university = self.client.get("/api/v1/documents?hub=university")
+
+        self.assertEqual(personal.status_code, 200)
+        self.assertEqual([doc["filename"] for doc in personal.json()["documents"]], ["private.txt"])
+        self.assertEqual(university.status_code, 200)
+        self.assertEqual(
+            [doc["filename"] for doc in university.json()["documents"]],
+            ["university.txt"],
+        )
+
+    def test_employee_cannot_delete_another_users_personal_document(self):
+        employee = {
+            "_id": ObjectId(),
+            "name": "Employee",
+            "email": "employee@example.test",
+            "role": "employee",
+        }
+        document_id = ObjectId()
+        database = FakeDatabase(
+            documents=[
+                {
+                    "_id": document_id,
+                    "hub_scope": "personal",
+                    "owner_user_id": ObjectId(),
+                }
+            ]
+        )
+        web.app.dependency_overrides[current_user] = lambda: employee
+
+        with patch.object(document_routes, "get_database", return_value=database):
+            response = self.client.delete(f"/api/v1/documents/{document_id}")
+
+        self.assertEqual(response.status_code, 404)
+
+    def test_employee_uploads_private_documents_under_user_s3_prefix(self):
+        employee = {
+            "_id": ObjectId(),
+            "name": "Employee",
+            "email": "employee@example.test",
+            "role": "employee",
+        }
+        database = FakeDatabase()
+        s3 = Mock()
+        settings = SimpleNamespace(s3_bucket="shared-test-bucket", max_upload_bytes=1024)
+        web.app.dependency_overrides[current_user] = lambda: employee
+
+        with (
+            patch.object(document_routes, "get_settings", return_value=settings),
+            patch.object(document_routes, "get_database", return_value=database),
+            patch.object(document_routes, "get_s3_client", return_value=s3),
+        ):
+            response = self.client.post(
+                "/api/v1/documents/upload",
+                files={"file": ("notes.txt", b"Study notes", "text/plain")},
+            )
+
+        self.assertEqual(response.status_code, 201)
+        self.assertEqual(database.documents.inserted["uploaded_by"], employee["_id"])
+        self.assertEqual(database.documents.inserted["hub_scope"], "personal")
+        self.assertEqual(database.documents.inserted["owner_user_id"], employee["_id"])
+        self.assertTrue(database.documents.inserted["s3_key"].startswith(f"users/{employee['_id']}/"))
+        self.assertEqual(len(database.documents.inserted["s3_key"].split("/")), 3)
+        self.assertNotIn("/documents/", database.documents.inserted["s3_key"])
+        self.assertEqual(database.documents.inserted["s3_bucket"], "shared-test-bucket")
+        s3.put_object.assert_called_once()
+
+    def test_employee_cannot_upload_to_university_corpus(self):
+        employee = {
+            "_id": ObjectId(),
+            "name": "Employee",
+            "email": "employee@example.test",
+            "role": "employee",
+        }
+        web.app.dependency_overrides[current_user] = lambda: employee
+
+        response = self.client.post(
+            "/api/v1/documents/upload?hub=university",
+            files={"file": ("notes.txt", b"Study notes", "text/plain")},
+        )
+
+        self.assertEqual(response.status_code, 403)
+
+    def test_admin_docx_upload_uses_flat_university_data_hub_prefix(self):
+        admin = {
+            "_id": ObjectId(),
+            "name": "Admin",
+            "email": "admin@example.test",
+            "role": "admin",
+        }
+        docx = BytesIO()
+        with ZipFile(docx, "w") as archive:
+            archive.writestr("[Content_Types].xml", "<Types/>")
+            archive.writestr("word/document.xml", "<document/>")
+        database = FakeDatabase()
+        s3 = Mock()
+        settings = SimpleNamespace(s3_bucket="company-knowledge-bases", max_upload_bytes=1024)
+        web.app.dependency_overrides[current_user] = lambda: admin
+
+        with (
+            patch.object(document_routes, "get_settings", return_value=settings),
+            patch.object(document_routes, "get_database", return_value=database),
+            patch.object(document_routes, "get_s3_client", return_value=s3),
+        ):
+            response = self.client.post(
+                "/api/v1/documents/upload?hub=university",
+                files={
+                    "file": (
+                        "campus-policy.docx",
+                        docx.getvalue(),
+                        "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+                    )
+                },
+            )
+
+        self.assertEqual(response.status_code, 201)
+        self.assertEqual(database.documents.inserted["s3_bucket"], "company-knowledge-bases")
+        self.assertTrue(database.documents.inserted["s3_key"].startswith("university-data-hub/"))
+        self.assertEqual(len(database.documents.inserted["s3_key"].split("/")), 2)
+        s3.put_object.assert_called_once()
+
+    def test_ingestion_start_is_owner_scoped_and_university_admin_only(self):
+        employee_id = ObjectId()
+        document = {
+            "_id": ObjectId(),
+            "hub_scope": "personal",
+            "owner_user_id": ObjectId(),
+            "upload_status": "uploaded",
+            "ingestion_status": "pending",
+        }
+        database = FakeDatabase(documents=[document])
+        employee = {
+            "_id": employee_id,
+            "name": "Employee",
+            "email": "employee@example.test",
+            "role": "employee",
+        }
+        web.app.dependency_overrides[current_user] = lambda: employee
+
+        with patch.object(ingestion_routes, "get_database", return_value=database):
+            unauthorized = self.client.post(
+                "/api/v1/ingestion/start",
+                json={"document_id": str(document["_id"]), "hub": "personal"},
+            )
+        self.assertEqual(unauthorized.status_code, 409)
+
+        document["owner_user_id"] = employee_id
+        job = {"_id": ObjectId()}
+        with (
+            patch.object(ingestion_routes, "get_database", return_value=database),
+            patch.object(ingestion_routes, "enqueue_ingestion", return_value=job) as enqueue,
+            patch.object(ingestion_routes, "job_response", return_value={"job_id": "queued"}),
+        ):
+            authorized = self.client.post(
+                "/api/v1/ingestion/start",
+                json={"document_id": str(document["_id"]), "hub": "personal"},
+            )
+            university = self.client.post(
+                "/api/v1/ingestion/start",
+                json={"document_id": str(document["_id"]), "hub": "university"},
+            )
+
+        self.assertEqual(authorized.status_code, 202)
+        enqueue.assert_called_once_with(document, employee_id)
+        self.assertEqual(university.status_code, 403)
+
+    def test_browser_mutations_reject_untrusted_origins(self):
+        response = self.client.post(
+            "/api/v1/auth/login",
+            headers={"Origin": "https://attacker.example"},
+            json={"email": "admin@example.test", "password": "irrelevant"},
+        )
+
+        self.assertEqual(response.status_code, 403)
+        self.assertEqual(response.json()["error"]["code"], "forbidden")
+
+    def test_signed_session_can_reach_health_during_mongodb_outage(self):
+        settings = SimpleNamespace(jwt_secret="s" * 40, jwt_expiry_minutes=60)
+        with patch("backend.app.security.get_settings", return_value=settings):
+            token = create_access_token(
+                str(ObjectId()),
+                "admin",
+                "Workspace Admin",
+                "admin@example.test",
+            )
+            self.client.cookies.set("rag_session", token)
+            health_settings = SimpleNamespace(
+                s3_bucket="",
+                qdrant_collection="company_knowledge_base",
+            )
+
+            def fake_probe(name, _check):
+                return {
+                    "name": name,
+                    "status": "unhealthy" if name == "mongodb" else "healthy",
+                }
+
+            with (
+                patch.object(health_routes, "get_settings", return_value=health_settings),
+                patch.object(health_routes, "_run_probe", side_effect=fake_probe),
+            ):
+                response = self.client.get("/api/v1/health")
+
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.json()["status"], "degraded")
+        mongodb = next(
+            service for service in response.json()["services"] if service["name"] == "mongodb"
+        )
+        self.assertEqual(mongodb["status"], "unhealthy")
+
+    def test_login_normalizes_email_and_sets_http_only_cookie(self):
+        user = {
+            "_id": "user-id",
+            "name": "Admin",
+            "email": "admin@example.test",
+            "password_hash": "hashed",
+            "role": "admin",
+            "is_active": True,
+        }
+        database = FakeDatabase(user=user)
+        with (
+            patch.object(auth_routes, "get_database", return_value=database),
+            patch.object(auth_routes, "verify_password", return_value=True),
+            patch.object(auth_routes, "create_access_token", return_value="signed-token"),
+        ):
+            response = self.client.post(
+                "/api/v1/auth/login",
+                json={"email": "  ADMIN@example.test ", "password": "valid-password"},
+            )
+
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.json()["user"]["role"], "admin")
+        self.assertIn("httponly", response.headers["set-cookie"].casefold())
+        self.assertEqual(database.users.updated[0], {"_id": "user-id"})
+
+    def test_chat_returns_explicit_fallback_without_published_documents(self):
+        web.app.dependency_overrides[current_user] = lambda: {
+            "_id": "employee-id",
+            "role": "employee",
+        }
+        with patch.object(chat_routes, "get_database", return_value=FakeDatabase()):
+            response = self.client.post(
+                "/api/v1/chat",
+                json={"question": "What is the leave policy?"},
+            )
+
+        self.assertEqual(response.status_code, 200)
+        self.assertIn("do not contain enough information", response.json()["answer"])
+        self.assertEqual(response.json()["sources"], [])
+
+    def test_chat_returns_only_sources_referenced_by_valid_citations(self):
+        document_id = ObjectId()
+        document = {
+            "_id": document_id,
+            "filename": "Employee_Handbook.docx",
+            "version": 1,
+            "active_job_id": ObjectId(),
+            "uploaded_by": "employee-id",
+            "is_active": True,
+            "ingestion_status": "indexed",
+        }
+        point = SimpleNamespace(
+            id="chunk-1",
+            payload={
+                "document_id": str(document_id),
+                "chunk_index": 0,
+                "text": "Eligible employees receive 16 weeks of leave.",
+            },
+            score=0.9,
+        )
+        qdrant = Mock()
+        qdrant.query_points.return_value = SimpleNamespace(points=[point])
+        web.app.dependency_overrides[current_user] = lambda: {
+            "_id": "employee-id",
+            "role": "employee",
+        }
+        with (
+            patch.object(chat_routes, "get_database", return_value=FakeDatabase(documents=[document])),
+            patch.object(chat_routes, "get_qdrant_client", return_value=qdrant),
+            patch("backend.rag.query_llm.query_llm", return_value="leave policy"),
+            patch("backend.rag.embeddings.create_embedding", return_value=[0.1] * 768),
+            patch("backend.rag.store_embedding_to_db.to_sparse_vector", return_value=object()),
+            patch(
+                "backend.rag.generate_user_response.call_llm",
+                return_value="Eligible employees receive 16 weeks of leave [S1].",
+            ),
+        ):
+            response = self.client.post(
+                "/api/v1/chat",
+                json={"question": "How much leave is available?"},
+            )
+
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(
+            response.json()["sources"],
+            [
+                {
+                    "source_id": "S1",
+                    "document_id": str(document_id),
+                    "filename": "Employee_Handbook.docx",
+                    "chunk_index": 0,
+                }
+            ],
+        )
+
+    def test_personal_chat_excludes_other_users_documents_and_vector_jobs(self):
+        user_id = ObjectId()
+        own_job_id = ObjectId()
+        other_document_id = ObjectId()
+        own_document = {
+            "_id": ObjectId(),
+            "filename": "own-notes.txt",
+            "version": 1,
+            "active_job_id": own_job_id,
+            "hub_scope": "personal",
+            "owner_user_id": user_id,
+            "is_active": True,
+            "ingestion_status": "indexed",
+        }
+        other_document = {
+            "_id": other_document_id,
+            "filename": "other-users-notes.txt",
+            "version": 1,
+            "active_job_id": ObjectId(),
+            "hub_scope": "personal",
+            "owner_user_id": ObjectId(),
+            "is_active": True,
+            "ingestion_status": "indexed",
+        }
+        other_point = SimpleNamespace(
+            id="other-user-chunk",
+            payload={
+                "document_id": str(other_document_id),
+                "chunk_index": 0,
+                "text": "Private content from another account.",
+            },
+            score=0.9,
+        )
+        qdrant = Mock()
+        qdrant.query_points.return_value = SimpleNamespace(points=[other_point])
+        web.app.dependency_overrides[current_user] = lambda: {
+            "_id": user_id,
+            "role": "employee",
+        }
+
+        with (
+            patch.object(
+                chat_routes,
+                "get_database",
+                return_value=FakeDatabase(documents=[own_document, other_document]),
+            ),
+            patch.object(chat_routes, "get_qdrant_client", return_value=qdrant),
+            patch("backend.rag.query_llm.query_llm", return_value="study notes"),
+            patch("backend.rag.embeddings.create_embedding", return_value=[0.1] * 768),
+            patch("backend.rag.store_embedding_to_db.to_sparse_vector", return_value=object()),
+        ):
+            response = self.client.post(
+                "/api/v1/chat",
+                json={"question": "What do my notes say?", "hub": "personal"},
+            )
+
+        self.assertIn("do not contain enough information", response.json()["answer"])
+        self.assertEqual(response.json()["sources"], [])
+        qdrant_filter = qdrant.query_points.call_args.kwargs["query_filter"]
+        allowed_job_ids = qdrant_filter.must[0].match.any
+        self.assertEqual(allowed_job_ids, [str(own_job_id)])
+
+    def test_chat_abstains_when_the_answer_uses_an_unknown_source_id(self):
+        document_id = ObjectId()
+        document = {
+            "_id": document_id,
+            "filename": "Employee_Handbook.docx",
+            "version": 1,
+            "active_job_id": ObjectId(),
+            "uploaded_by": "employee-id",
+            "is_active": True,
+            "ingestion_status": "indexed",
+        }
+        point = SimpleNamespace(
+            id="chunk-1",
+            payload={
+                "document_id": str(document_id),
+                "chunk_index": 0,
+                "text": "Eligible employees receive 16 weeks of leave.",
+            },
+            score=0.9,
+        )
+        qdrant = Mock()
+        qdrant.query_points.return_value = SimpleNamespace(points=[point])
+        web.app.dependency_overrides[current_user] = lambda: {
+            "_id": "employee-id",
+            "role": "employee",
+        }
+        with (
+            patch.object(chat_routes, "get_database", return_value=FakeDatabase(documents=[document])),
+            patch.object(chat_routes, "get_qdrant_client", return_value=qdrant),
+            patch("backend.rag.query_llm.query_llm", return_value="leave policy"),
+            patch("backend.rag.embeddings.create_embedding", return_value=[0.1] * 768),
+            patch("backend.rag.store_embedding_to_db.to_sparse_vector", return_value=object()),
+            patch(
+                "backend.rag.generate_user_response.call_llm",
+                return_value="Employees receive 52 weeks of leave [S2].",
+            ),
+        ):
+            response = self.client.post(
+                "/api/v1/chat",
+                json={"question": "How much leave is available?"},
+            )
+
+        self.assertIn("do not contain enough information", response.json()["answer"])
+        self.assertEqual(response.json()["sources"], [])
+
+
+if __name__ == "__main__":
+    unittest.main()

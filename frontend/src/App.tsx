@@ -1,0 +1,210 @@
+import { useCallback, useEffect, useState } from 'react'
+import type { FormEvent } from 'react'
+import { api } from './api'
+import type { User } from './api'
+import AssistantPage from './pages/AssistantPage'
+import DocumentsPage from './pages/DocumentsPage'
+import HealthPage from './pages/HealthPage'
+import HubSelectorPage from './pages/HubSelectorPage'
+import IngestionPage from './pages/IngestionPage'
+import LoginPage from './pages/LoginPage'
+import SupportPage from './pages/SupportPage'
+import './App.css'
+
+type Page =
+  | 'hub'
+  | 'personal-documents'
+  | 'personal-ingestion'
+  | 'personal-assistant'
+  | 'university-documents'
+  | 'university-ingestion'
+  | 'university-assistant'
+  | 'health'
+  | 'personal-support'
+
+const pages: Page[] = [
+  'hub',
+  'personal-documents',
+  'personal-ingestion',
+  'personal-assistant',
+  'university-documents',
+  'university-ingestion',
+  'university-assistant',
+  'health',
+  'personal-support',
+]
+
+function pageFromHash(): Page {
+  const route = window.location.hash.replace('#/', '')
+  return pages.includes(route as Page) ? route as Page : 'hub'
+}
+
+export default function App() {
+  const [user, setUser] = useState<User | null>(null)
+  const [sessionChecked, setSessionChecked] = useState(false)
+  const [page, setPage] = useState<Page>(pageFromHash)
+  const [loginError, setLoginError] = useState('')
+  const [loginBusy, setLoginBusy] = useState(false)
+  const [logoutBusy, setLogoutBusy] = useState(false)
+
+  useEffect(() => {
+    let active = true
+    api.me().then(({ user: current }) => {
+      if (active) setUser(current)
+    }).catch(() => {
+      if (active) setUser(null)
+    }).finally(() => {
+      if (active) setSessionChecked(true)
+    })
+    return () => { active = false }
+  }, [])
+
+  useEffect(() => {
+    const onHashChange = () => setPage(pageFromHash())
+    window.addEventListener('hashchange', onHashChange)
+    return () => window.removeEventListener('hashchange', onHashChange)
+  }, [])
+
+  const navigate = useCallback((next: Page | 'login') => {
+    const hash = next === 'login' ? '#/login' : `#/${next}`
+    if (window.location.hash !== hash) window.location.hash = hash
+    if (next !== 'login') setPage(next)
+  }, [])
+
+  const onLogin = async (event: FormEvent<HTMLFormElement>) => {
+    event.preventDefault()
+    const form = new FormData(event.currentTarget)
+    setLoginBusy(true)
+    setLoginError('')
+    try {
+      const result = await api.login(String(form.get('email')), String(form.get('password')))
+      setUser(result.user)
+      navigate('hub')
+    } catch (error) {
+      setLoginError(error instanceof Error ? error.message : 'Sign in failed.')
+    } finally {
+      setLoginBusy(false)
+    }
+  }
+
+  const onLogout = async () => {
+    setLogoutBusy(true)
+    try {
+      await api.logout()
+    } finally {
+      setUser(null)
+      setLogoutBusy(false)
+      navigate('login')
+    }
+  }
+
+  if (!sessionChecked) {
+    return <main className="loading-screen" aria-live="polite">Checking your session…</main>
+  }
+
+  if (!user || window.location.hash === '#/login') {
+    return <LoginPage onSubmit={onLogin} error={loginError} busy={loginBusy} />
+  }
+
+  const admin = user.role === 'admin'
+  const allowedPages: Page[] = admin
+    ? pages
+    : [
+        'hub',
+        'personal-documents',
+        'personal-ingestion',
+        'personal-assistant',
+        'university-assistant',
+        'personal-support',
+      ]
+  const activePage = allowedPages.includes(page) ? page : 'hub'
+
+  if (activePage === 'hub') {
+    return <HubSelectorPage user={user} onSignOut={() => void onLogout()} signingOut={logoutBusy} />
+  }
+
+  const personalHub = activePage.startsWith('personal-')
+  const navigation: { id: Page; label: string; icon: string }[] = personalHub
+    ? [
+        { id: 'personal-documents', label: 'Personal Study Hub', icon: '⇧' },
+        { id: 'personal-ingestion', label: 'RAG Ingestion', icon: '⌘' },
+        { id: 'personal-assistant', label: 'AI Assistant', icon: '▣' },
+        ...(admin
+          ? [{ id: 'health' as Page, label: 'System Health', icon: '⌁' }]
+          : [{ id: 'personal-support' as Page, label: 'Help & Support', icon: '◉' }]),
+      ]
+    : admin
+      ? [
+          { id: 'university-documents', label: 'Documents Upload', icon: '⇧' },
+          { id: 'health', label: 'System Health', icon: '⌁' },
+          { id: 'university-ingestion', label: 'RAG Ingestion', icon: '⌘' },
+          { id: 'university-assistant', label: 'AI Assistant', icon: '▣' },
+        ]
+      : [
+          { id: 'university-assistant', label: 'AI Assistant', icon: '▣' },
+        ]
+
+  const activeHub = personalHub ? 'personal' : 'university'
+  const canManageUniversity = admin && activeHub === 'university'
+
+  return (
+    <div className="workspace">
+      <aside className="sidebar">
+        <div className="brand">
+          <span className="brand-icon" aria-hidden="true">▤</span>
+          <span><strong>ScholarVault</strong><small>{admin ? 'Admin Console' : 'Student Portal'}</small></span>
+        </div>
+        <nav className="primary-nav" aria-label="Main navigation">
+          {navigation.map((item) => (
+            <button
+              className={`nav-link ${activePage === item.id ? 'selected' : ''}`}
+              key={item.id}
+              onClick={() => navigate(item.id)}
+            >
+              <span className="nav-icon" aria-hidden="true">{item.icon}</span>{item.label}
+            </button>
+          ))}
+        </nav>
+        <div className="sidebar-user">
+          <div className="avatar" aria-hidden="true">
+            {user.name.split(' ').map((part) => part[0]).slice(0, 2).join('').toUpperCase()}
+          </div>
+          <span className="user-label">
+            <strong>{user.name}</strong>
+            <small>{admin ? 'Administrator' : 'Student'}</small>
+          </span>
+          <button
+            className="logout-button"
+            onClick={() => void onLogout()}
+            disabled={logoutBusy}
+            aria-label="Sign out"
+          >
+            ↪
+          </button>
+        </div>
+      </aside>
+      <main className="main-content">
+        {activePage === 'personal-assistant' && <AssistantPage hub="personal" />}
+        {activePage === 'university-assistant' && <AssistantPage hub="university" />}
+        {activePage === 'personal-documents' && (
+          <DocumentsPage
+            hub="personal"
+            canDelete
+            onNavigateToIngestion={() => navigate('personal-ingestion')}
+          />
+        )}
+        {activePage === 'university-documents' && admin && (
+          <DocumentsPage
+            hub="university"
+            canDelete
+            onNavigateToIngestion={() => navigate('university-ingestion')}
+          />
+        )}
+        {activePage === 'personal-ingestion' && <IngestionPage hub="personal" />}
+        {activePage === 'university-ingestion' && canManageUniversity && <IngestionPage hub="university" />}
+        {activePage === 'health' && admin && <HealthPage />}
+        {activePage === 'personal-support' && <SupportPage />}
+      </main>
+    </div>
+  )
+}
