@@ -2,12 +2,34 @@ const API_BASE = import.meta.env.VITE_API_BASE_URL ?? "/api/v1"
 
 export type Role = "admin" | "employee"
 export type HubScope = "personal" | "university"
+export type AccountType = "student" | "teacher"
+
+export interface AccountRequestInput {
+  name: string
+  email: string
+  password: string
+  account_type: AccountType
+  student_id?: string
+  teacher_id?: string
+}
+
+export interface AccountApproval {
+  request_id: string
+  name: string
+  email: string
+  account_type: AccountType
+  student_id: string | null
+  teacher_id: string | null
+  status: "pending" | "approved" | "denied"
+  created_at: string | null
+}
 
 export interface User {
   id: string
   name: string
   email: string
   role: Role
+  account_type?: AccountType
 }
 
 export interface DocumentRecord {
@@ -82,10 +104,25 @@ async function request<T>(path: string, init: RequestInit = {}): Promise<T> {
 }
 
 export const api = {
-  login: (email: string, password: string) =>
+  login: (email: string, password: string, role?: Role) =>
     request<{ user: User }>("/auth/login", {
       method: "POST",
-      body: JSON.stringify({ email, password }),
+      body: JSON.stringify({ email, password, role }),
+    }),
+  submitAccountRequest: (accountRequest: AccountRequestInput) =>
+    request<{ request_id: string; message: string }>("/auth/signup", {
+      method: "POST",
+      body: JSON.stringify(accountRequest),
+    }),
+  accountApprovals: () =>
+    request<{ requests: AccountApproval[] }>("/account-approvals"),
+  approveAccountRequest: (requestId: string) =>
+    request<{ request: AccountApproval }>(`/account-approvals/${encodeURIComponent(requestId)}/approve`, {
+      method: "POST",
+    }),
+  denyAccountRequest: (requestId: string) =>
+    request<{ request: AccountApproval }>(`/account-approvals/${encodeURIComponent(requestId)}/deny`, {
+      method: "POST",
     }),
   me: () => request<{ user: User }>("/auth/me"),
   logout: () => request<{ success: boolean }>("/auth/logout", { method: "POST" }),
