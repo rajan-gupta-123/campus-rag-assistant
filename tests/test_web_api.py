@@ -15,12 +15,14 @@ from bson import ObjectId
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 import backend.app.main as web
+from backend.app.api import account_approvals as approval_routes
 from backend.app.api import auth as auth_routes
 from backend.app.api import chat as chat_routes
 from backend.app.api import documents as document_routes
 from backend.app.api import health as health_routes
 from backend.app.api import ingestion as ingestion_routes
 from backend.app.dependencies import current_user
+from backend.app.schemas import LoginRequest
 from backend.app.security import create_access_token, hash_password, verify_password
 
 
@@ -273,7 +275,7 @@ class WebApiTests(unittest.TestCase):
         admin = {
             "_id": ObjectId(),
             "name": "Admin",
-            "email": "admin@example.test",
+            "email": "admin@example.com",
             "role": "admin",
         }
         docx = BytesIO()
@@ -400,7 +402,7 @@ class WebApiTests(unittest.TestCase):
         user = {
             "_id": "user-id",
             "name": "Admin",
-            "email": "admin@example.test",
+            "email": "admin@example.com",
             "password_hash": "hashed",
             "role": "admin",
             "is_active": True,
@@ -413,13 +415,248 @@ class WebApiTests(unittest.TestCase):
         ):
             response = self.client.post(
                 "/api/v1/auth/login",
-                json={"email": "  ADMIN@example.test ", "password": "valid-password"},
+                json={"email": "  ADMIN@example.com ", "password": "valid-password"},
             )
 
         self.assertEqual(response.status_code, 200)
         self.assertEqual(response.json()["user"]["role"], "admin")
         self.assertIn("httponly", response.headers["set-cookie"].casefold())
         self.assertEqual(database.users.updated[0], {"_id": "user-id"})
+
+    def test_login_and_signup_reject_invalid_email_addresses(self):
+        login_response = self.client.post(
+            "/api/v1/auth/login",
+            json={"email": "not-an-email", "password": "password"},
+        )
+        signup_response = self.client.post(
+            "/api/v1/auth/signup",
+            json={
+                "name": "Maya Patel",
+                "email": "not-an-email",
+                "password": "long-enough-password",
+                "account_type": "student",
+                "student_id": "STU-2026-0412",
+            },
+        )
+
+        self.assertEqual(login_response.status_code, 422)
+        self.assertEqual(signup_response.status_code, 422)
+        self.assertEqual(
+            login_response.json()["error"]["message"],
+            "Enter a valid email address.",
+        )
+        self.assertEqual(
+            signup_response.json()["error"]["message"],
+            "Enter a valid email address.",
+        )
+
+    def test_login_rejects_a_role_that_does_not_match_the_account(self):
+        user = {
+            "_id": "user-id",
+            "name": "Admin",
+            "email": "admin@example.com",
+            "password_hash": "hashed",
+            "role": "admin",
+            "is_active": True,
+        }
+        database = FakeDatabase(user=user)
+        with (
+            patch.object(auth_routes, "get_database", return_value=database),
+            patch.object(auth_routes, "verify_password", return_value=True),
+            patch.object(auth_routes, "create_access_token") as create_access_token,
+        ):
+            with self.assertRaises(HTTPException) as error:
+                auth_routes.login(
+                    LoginRequest(
+                        email="admin@example.com",
+                        password="valid-password",
+                        role="employee",
+                    )
+                )
+
+        self.assertEqual(error.exception.status_code, 401)
+        self.assertEqual(error.exception.detail, "Account does not match the selected role.")
+        create_access_token.assert_not_called()
+        self.assertIsNone(database.users.updated)
+
+    def test_employee_cannot_sign_in_through_the_admin_tab(self):
+        user = {
+            "_id": "employee-id",
+            "name": "Employee",
+            "email": "employee@example.com",
+            "password_hash": "hashed",
+            "role": "employee",
+            "is_active": True,
+        }
+        database = FakeDatabase(user=user)
+        with (
+            patch.object(auth_routes, "get_database", return_value=database),
+            patch.object(auth_routes, "verify_password", return_value=True),
+            patch.object(auth_routes, "create_access_token") as create_access_token,
+        ):
+            with self.assertRaises(HTTPException) as error:
+                auth_routes.login(
+                    LoginRequest(
+                        email="employee@example.com",
+                        password="valid-password",
+                        role="admin",
+                    )
+                )
+
+        self.assertEqual(error.exception.status_code, 403)
+        self.assertEqual(
+            error.exception.detail,
+            "You are not authorised admin kindly check with the support team",
+        )
+        create_access_token.assert_not_called()
+        self.assertIsNone(database.users.updated)
+
+    def test_teacher_signup_is_stored_as_an_inactive_hashed_account(self):
+        request_id = ObjectId()
+        users = Mock()
+        users.find_one.return_value = None
+        users.insert_one.return_value = SimpleNamespace(inserted_id=request_id)
+        database = SimpleNamespace(users=users)
+        with (
+            patch.object(auth_routes, "get_database", return_value=database),
+            patch.object(auth_routes, "hash_password", return_value="hashed-password"),
+        ):
+            response = self.client.post(
+                "/api/v1/auth/signup",
+                json={
+                    "name": " Dr. Rohan Verma ",
+                    "email": " ROHAN@example.com ",
+                    "password": "long-enough-password",
+                    "account_type": "teacher",
+                    "teacher_id": " TCH-1084 ",
+                },
+            )
+
+        stored_user = users.insert_one.call_args.args[0]
+        self.assertEqual(response.status_code, 202)
+        self.assertEqual(response.json()["request_id"], str(request_id))
+        self.assertEqual(stored_user["email"], "rohan@example.com")
+        self.assertEqual(stored_user["teacher_id"], "TCH-1084")
+        self.assertNotIn("student_id", stored_user)
+        self.assertEqual(stored_user["password_hash"], "hashed-password")
+        self.assertNotIn("password", stored_user)
+        self.assertEqual(stored_user["approval_status"], "pending")
+        self.assertFalse(stored_user["is_active"])
+
+    def test_student_signup_stores_only_the_student_id(self):
+        users = Mock()
+        users.find_one.return_value = None
+        users.insert_one.return_value = SimpleNamespace(inserted_id=ObjectId())
+        database = SimpleNamespace(users=users)
+        with (
+            patch.object(auth_routes, "get_database", return_value=database),
+            patch.object(auth_routes, "hash_password", return_value="hashed-password"),
+        ):
+            response = self.client.post(
+                "/api/v1/auth/signup",
+                json={
+                    "name": "Maya Patel",
+                    "email": "maya@example.com",
+                    "password": "long-enough-password",
+                    "account_type": "student",
+                    "student_id": "STU-2026-0412",
+                },
+            )
+
+        self.assertEqual(response.status_code, 202)
+        stored_user = users.insert_one.call_args.args[0]
+        self.assertEqual(stored_user["student_id"], "STU-2026-0412")
+        self.assertNotIn("teacher_id", stored_user)
+
+    def test_approving_an_account_activates_the_pending_user(self):
+        request_id = ObjectId()
+        admin_id = ObjectId()
+        pending_user = {
+            "_id": request_id,
+            "name": "Maya Patel",
+            "email": "maya@example.test",
+            "role": "employee",
+            "account_type": "student",
+            "student_id": "STU-2026-0412",
+            "approval_status": "pending",
+            "is_active": False,
+            "created_at": datetime.now(timezone.utc),
+        }
+        users = Mock()
+        users.find_one.return_value = pending_user
+        users.update_one.return_value = SimpleNamespace(matched_count=1)
+        database = SimpleNamespace(users=users)
+        with patch.object(approval_routes, "get_database", return_value=database):
+            response = approval_routes.approve_account_request(
+                str(request_id),
+                {"_id": admin_id},
+            )
+
+        update = users.update_one.call_args.args[1]["$set"]
+        self.assertEqual(update["approval_status"], "approved")
+        self.assertTrue(update["is_active"])
+        self.assertEqual(update["approved_by"], admin_id)
+        self.assertEqual(response["request"]["status"], "approved")
+        self.assertEqual(response["request"]["student_id"], "STU-2026-0412")
+
+    def test_denied_request_remains_inactive(self):
+        request_id = ObjectId()
+        denied_user = {
+            "_id": request_id,
+            "name": "Maya Patel",
+            "email": "maya@example.test",
+            "role": "employee",
+            "account_type": "student",
+            "student_id": "STU-2026-0412",
+            "approval_status": "pending",
+            "is_active": False,
+            "created_at": datetime.now(timezone.utc),
+        }
+        users = Mock()
+        users.find_one.return_value = denied_user
+        users.update_one.return_value = SimpleNamespace(matched_count=1)
+        database = SimpleNamespace(users=users)
+        with patch.object(approval_routes, "get_database", return_value=database):
+            response = approval_routes.deny_account_request(
+                str(request_id),
+                {"_id": ObjectId()},
+            )
+
+        changes = users.update_one.call_args.args[1]["$set"]
+        self.assertEqual(changes["approval_status"], "denied")
+        self.assertFalse(changes["is_active"])
+        self.assertEqual(response["request"]["status"], "denied")
+
+    def test_account_approval_list_is_admin_only_and_hides_password_hashes(self):
+        approval = {
+            "_id": ObjectId(),
+            "name": "Maya Patel",
+            "email": "maya@example.test",
+            "account_type": "student",
+            "student_id": "STU-2026-0412",
+            "approval_status": "pending",
+            "password_hash": "must-not-be-returned",
+            "created_at": datetime.now(timezone.utc),
+        }
+        database = FakeDatabase()
+        database.users.results = [approval]
+        admin = {"_id": ObjectId(), "role": "admin"}
+        with patch.object(approval_routes, "get_database", return_value=database):
+            web.app.dependency_overrides[current_user] = lambda: admin
+            response = self.client.get("/api/v1/account-approvals")
+
+            self.assertEqual(response.status_code, 200)
+            request = response.json()["requests"][0]
+            self.assertEqual(request["student_id"], "STU-2026-0412")
+            self.assertNotIn("password_hash", request)
+
+            web.app.dependency_overrides[current_user] = lambda: {
+                "_id": ObjectId(),
+                "role": "employee",
+            }
+            denied = self.client.get("/api/v1/account-approvals")
+
+        self.assertEqual(denied.status_code, 403)
 
     def test_chat_returns_explicit_fallback_without_published_documents(self):
         web.app.dependency_overrides[current_user] = lambda: {

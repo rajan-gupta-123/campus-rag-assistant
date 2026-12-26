@@ -2,12 +2,14 @@ import { useCallback, useEffect, useState } from 'react'
 import type { FormEvent } from 'react'
 import { api } from './api'
 import type { User } from './api'
+import AccountApprovalsPage from './pages/AccountApprovalsPage'
 import AssistantPage from './pages/AssistantPage'
 import DocumentsPage from './pages/DocumentsPage'
 import HealthPage from './pages/HealthPage'
 import HubSelectorPage from './pages/HubSelectorPage'
 import IngestionPage from './pages/IngestionPage'
 import LoginPage from './pages/LoginPage'
+import SignupPage from './pages/SignupPage'
 import SupportPage from './pages/SupportPage'
 import './App.css'
 
@@ -21,6 +23,8 @@ type Page =
   | 'university-assistant'
   | 'health'
   | 'personal-support'
+  | 'account-approvals'
+  | 'signup'
 
 const pages: Page[] = [
   'hub',
@@ -32,6 +36,8 @@ const pages: Page[] = [
   'university-assistant',
   'health',
   'personal-support',
+  'account-approvals',
+  'signup',
 ]
 
 function pageFromHash(): Page {
@@ -74,10 +80,15 @@ export default function App() {
   const onLogin = async (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault()
     const form = new FormData(event.currentTarget)
+    const role = form.get('role')
+    if (role !== 'admin' && role !== 'employee') {
+      setLoginError('Choose Admin or Student before signing in.')
+      return
+    }
     setLoginBusy(true)
     setLoginError('')
     try {
-      const result = await api.login(String(form.get('email')), String(form.get('password')))
+      const result = await api.login(String(form.get('email')).trim(), String(form.get('password')), role)
       setUser(result.user)
       navigate('hub')
     } catch (error) {
@@ -103,7 +114,10 @@ export default function App() {
   }
 
   if (!user || window.location.hash === '#/login') {
-    return <LoginPage onSubmit={onLogin} error={loginError} busy={loginBusy} />
+    if (!user && window.location.hash === '#/signup') {
+      return <SignupPage onSignIn={() => navigate('login')} />
+    }
+    return <LoginPage onSubmit={onLogin} error={loginError} busy={loginBusy} onSignUp={() => navigate('signup')} />
   }
 
   const admin = user.role === 'admin'
@@ -123,14 +137,17 @@ export default function App() {
     return <HubSelectorPage user={user} onSignOut={() => void onLogout()} signingOut={logoutBusy} />
   }
 
-  const personalHub = activePage.startsWith('personal-')
+  const personalHub = activePage.startsWith('personal-') || activePage === 'account-approvals'
   const navigation: { id: Page; label: string; icon: string }[] = personalHub
     ? [
         { id: 'personal-documents', label: 'Personal Study Hub', icon: '⇧' },
         { id: 'personal-ingestion', label: 'RAG Ingestion', icon: '⌘' },
         { id: 'personal-assistant', label: 'AI Assistant', icon: '▣' },
         ...(admin
-          ? [{ id: 'health' as Page, label: 'System Health', icon: '⌁' }]
+          ? [
+              { id: 'health' as Page, label: 'System Health', icon: '⌁' },
+              { id: 'account-approvals' as Page, label: 'Account Approvals', icon: '✓' },
+            ]
           : [{ id: 'personal-support' as Page, label: 'Help & Support', icon: '◉' }]),
       ]
     : admin
@@ -171,7 +188,7 @@ export default function App() {
           </div>
           <span className="user-label">
             <strong>{user.name}</strong>
-            <small>{admin ? 'Administrator' : 'Student'}</small>
+            <small>{admin ? 'Administrator' : user.account_type === 'teacher' ? 'Teacher' : 'Student'}</small>
           </span>
           <button
             className="logout-button"
@@ -186,6 +203,7 @@ export default function App() {
       <main className="main-content">
         {activePage === 'personal-assistant' && <AssistantPage hub="personal" />}
         {activePage === 'university-assistant' && <AssistantPage hub="university" />}
+        {activePage === 'account-approvals' && admin && <AccountApprovalsPage />}
         {activePage === 'personal-documents' && (
           <DocumentsPage
             hub="personal"
