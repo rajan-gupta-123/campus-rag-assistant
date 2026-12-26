@@ -23,6 +23,12 @@ document together in a transaction. The bootstrap command creates indexes and
 pre-provisioned accounts from `SEED_ADMIN_*` and `SEED_EMPLOYEE_*` variables.
 The employee support form stores requests in an additional `support_requests`
 MongoDB collection.
+Student and teacher sign-up requests are stored as inactive entries in `users`
+with `approval_status: "pending"` and a hashed password. Administrators can
+review them from Account Approvals; approval activates the account, while denial
+leaves it inactive. Student accounts store `student_id` and teacher accounts
+store `teacher_id`. Login, sign-up, and seeded accounts validate email syntax
+and normalize casing; mailbox ownership is not verified.
 
 ## Install
 

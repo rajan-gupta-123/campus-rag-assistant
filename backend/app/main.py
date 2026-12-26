@@ -80,13 +80,17 @@ async def http_error_handler(request: Request, error: HTTPException):
 
 
 @app.exception_handler(RequestValidationError)
-async def validation_error_handler(request: Request, _: RequestValidationError):
+async def validation_error_handler(request: Request, error: RequestValidationError):
+    invalid_email = any(
+        item.get("loc", ())[-1:] == ("email",)
+        for item in error.errors()
+    )
     return JSONResponse(
         status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
         content={
             "error": {
                 "code": "invalid_request",
-                "message": "Request validation failed.",
+                "message": "Enter a valid email address." if invalid_email else "Request validation failed.",
                 "request_id": str(request.headers.get("x-request-id") or ObjectId()),
             }
         },

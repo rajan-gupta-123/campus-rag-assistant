@@ -15,7 +15,11 @@ export default function HubSelectorPage({
     .slice(0, 2)
     .join('')
     .toUpperCase()
-  const roleLabel = user.role === 'admin' ? 'Administrator' : 'Student'
+  const roleLabel = user.role === 'admin'
+    ? 'Administrator'
+    : user.account_type === 'teacher'
+      ? 'Teacher'
+      : 'Student'
 
   return (
     <main className="hub-screen">

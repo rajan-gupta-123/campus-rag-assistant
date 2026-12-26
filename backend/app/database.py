@@ -21,6 +21,9 @@ def get_database() -> Database:
 def ensure_indexes() -> None:
     database = get_database()
     database.users.create_index([("email", ASCENDING)], unique=True)
+    database.users.create_index(
+        [("approval_status", ASCENDING), ("created_at", DESCENDING)]
+    )
     database.documents.create_index([("uploaded_at", DESCENDING)])
     database.documents.create_index(
         [("ingestion_status", ASCENDING), ("uploaded_at", DESCENDING)]
