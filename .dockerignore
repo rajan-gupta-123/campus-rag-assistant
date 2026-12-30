@@ -1,0 +1,13 @@
+.git
+.env
+.env.*
+venv/
+.venv/
+**/__pycache__/
+**/*.py[cod]
+frontend/node_modules/
+frontend/dist/
+frontend/.vite/
+docs/
+tests/
+PROJECT_HANDOFF.md
