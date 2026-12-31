@@ -1,15 +1,26 @@
+import logging
 import re
+import time
 import unicodedata
+from collections.abc import Callable
 
 from dotenv import load_dotenv
 from google import genai
-from google.genai import types
+from google.genai import errors, types
 
 load_dotenv()
 
+logger = logging.getLogger(__name__)
 client = genai.Client()
 EMBEDDING_MODEL = "gemini-embedding-001"
 EMBEDDING_DIMENSION = 768
+EMBEDDING_BATCH_SIZE = 25
+EMBEDDING_MAX_RETRIES = 3
+EMBEDDING_RETRY_BASE_SECONDS = 1.0
+EMBEDDING_RATE_LIMIT_BASE_SECONDS = 10.0
+EMBEDDING_MAX_RETRY_WAIT_SECONDS = 60.0
+_TRANSIENT_HTTP_STATUS_CODES = {429, 500, 502, 503, 504}
+_RETRY_DELAY_PATTERN = re.compile(r"retry(?:Delay| in)\D{0,10}(\d+(?:\.\d+)?)s", re.IGNORECASE)
 CHUNK_TARGET_CHARACTERS = 2000
 CHUNK_OVERLAP_UNITS = 2
 _MARKDOWN_HEADING = re.compile(r"^\s{0,3}#{1,6}\s+")
@@ -123,8 +134,14 @@ def clean_and_split_paragraphs(data: str) -> list[str]:
         text,
     )
 
+    def _normalize_block(block: str) -> str:
+        lines = [line.strip() for line in block.splitlines() if line.strip()]
+        if lines and all(line.startswith("|") for line in lines):
+            return "\n".join(re.sub(r"[ \t]+", " ", line) for line in lines)
+        return re.sub(r"\s+", " ", block).strip()
+
     paragraphs = [
-        re.sub(r"\s+", " ", paragraph).strip()
+        _normalize_block(paragraph)
         for paragraph in re.split(r"\n[ \t]*\n+", text)
         if paragraph.strip()
     ]
@@ -160,12 +177,64 @@ def clean_and_split_paragraphs(data: str) -> list[str]:
     return chunks
 
 
-def _embed_texts(texts: list[str]) -> list[list[float]]:
-    result = client.models.embed_content(
-        model=EMBEDDING_MODEL,
-        contents=texts,
-        config=types.EmbedContentConfig(output_dimensionality=EMBEDDING_DIMENSION),
-    )
+def _is_transient_error(error: Exception) -> bool:
+    if isinstance(error, (TimeoutError, ConnectionError)):
+        return True
+    if isinstance(error, errors.APIError):
+        return error.code in _TRANSIENT_HTTP_STATUS_CODES
+    return False
+
+
+def _retry_delay_seconds(error: Exception, attempt: int) -> float:
+    if isinstance(error, errors.APIError) and error.code == 429:
+        match = _RETRY_DELAY_PATTERN.search(str(error))
+        if match:
+            return min(float(match.group(1)) + 1.0, EMBEDDING_MAX_RETRY_WAIT_SECONDS)
+        return min(
+            EMBEDDING_RATE_LIMIT_BASE_SECONDS * (2**attempt),
+            EMBEDDING_MAX_RETRY_WAIT_SECONDS,
+        )
+    return EMBEDDING_RETRY_BASE_SECONDS * (2**attempt)
+
+
+def _embed_batch(
+    texts: list[str],
+    task_type: str | None = None,
+    batch_index: int = 1,
+    total_batches: int = 1,
+    on_retry: Callable[[int, int, float, int | None], None] | None = None,
+) -> list[list[float]]:
+    config_kwargs: dict[str, object] = {"output_dimensionality": EMBEDDING_DIMENSION}
+    if task_type:
+        config_kwargs["task_type"] = task_type
+    config = types.EmbedContentConfig(**config_kwargs)
+
+    for attempt in range(EMBEDDING_MAX_RETRIES + 1):
+        try:
+            result = client.models.embed_content(
+                model=EMBEDDING_MODEL,
+                contents=texts,
+                config=config,
+            )
+            break
+        except Exception as error:
+            if attempt >= EMBEDDING_MAX_RETRIES or not _is_transient_error(error):
+                raise
+            wait_seconds = _retry_delay_seconds(error, attempt)
+            status_code = error.code if isinstance(error, errors.APIError) else None
+            logger.warning(
+                "Embedding batch %d/%d failed (%s); retrying in %.1fs (attempt %d/%d)",
+                batch_index,
+                total_batches,
+                f"HTTP {status_code}" if status_code else type(error).__name__,
+                wait_seconds,
+                attempt + 1,
+                EMBEDDING_MAX_RETRIES,
+            )
+            if on_retry is not None:
+                on_retry(attempt + 1, EMBEDDING_MAX_RETRIES, wait_seconds, status_code)
+            time.sleep(wait_seconds)
+
     embeddings = result.embeddings or []
     if len(embeddings) != len(texts):
         raise RuntimeError(
@@ -186,6 +255,31 @@ def _embed_texts(texts: list[str]) -> list[list[float]]:
     return vectors
 
 
+def _embed_texts(
+    texts: list[str],
+    task_type: str | None = None,
+    on_progress: Callable[[int, int], None] | None = None,
+    on_retry: Callable[[int, int, float, int | None], None] | None = None,
+) -> list[list[float]]:
+    vectors: list[list[float]] = []
+    total_batches = (len(texts) + EMBEDDING_BATCH_SIZE - 1) // EMBEDDING_BATCH_SIZE
+    for batch_index, start in enumerate(range(0, len(texts), EMBEDDING_BATCH_SIZE), start=1):
+        batch = texts[start : start + EMBEDDING_BATCH_SIZE]
+        vectors.extend(
+            _embed_batch(
+                batch,
+                task_type=task_type,
+                batch_index=batch_index,
+                total_batches=total_batches,
+                on_retry=on_retry,
+            )
+        )
+        logger.info("Embedded batch %d/%d", batch_index, total_batches)
+        if on_progress is not None:
+            on_progress(batch_index, total_batches)
+    return vectors
+
+
 def create_embeddings(data: str) -> tuple[list[list[float]], list[str]]:
     paragraphs = clean_and_split_paragraphs(data)
     if not paragraphs:
@@ -193,16 +287,25 @@ def create_embeddings(data: str) -> tuple[list[list[float]], list[str]]:
     return embed_chunks(paragraphs), paragraphs
 
 
-def embed_chunks(chunks: list[str]) -> list[list[float]]:
+def embed_chunks(
+    chunks: list[str],
+    on_progress: Callable[[int, int], None] | None = None,
+    on_retry: Callable[[int, int, float, int | None], None] | None = None,
+) -> list[list[float]]:
     if not chunks:
         raise ValueError("Cannot create embeddings for empty chunks")
     if any(not isinstance(chunk, str) or not chunk.strip() for chunk in chunks):
         raise ValueError("Each chunk must contain text")
-    return _embed_texts(chunks)
+    return _embed_texts(
+        chunks,
+        task_type="RETRIEVAL_DOCUMENT",
+        on_progress=on_progress,
+        on_retry=on_retry,
+    )
 
 
 def create_embedding(data: str) -> list[float]:
     paragraphs = clean_and_split_paragraphs(data)
     if not paragraphs:
         raise ValueError("Cannot create an embedding for empty text")
-    return _embed_texts(["\n\n".join(paragraphs)])[0]
+    return _embed_texts(["\n\n".join(paragraphs)], task_type="RETRIEVAL_QUERY")[0]

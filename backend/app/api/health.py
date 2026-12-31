@@ -69,7 +69,8 @@ def health():
         def check_gemini():
             from google import genai
 
-            genai.Client().models.list()
+            client = genai.Client()
+            next(iter(client.models.list()), None)
 
         checks.append(_run_probe("gemini", check_gemini))
     else:

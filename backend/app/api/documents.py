@@ -183,6 +183,18 @@ def upload_document(
             "The document could not be stored. Please retry.",
         ) from error
     document["upload_status"] = "uploaded"
+    if hub == "personal":
+        from backend.app.ingestion import enqueue_ingestion
+
+        try:
+            enqueue_ingestion(document, user["_id"])
+            document["ingestion_status"] = "queued"
+        except Exception as error:
+            logger.warning(
+                "Could not auto-queue ingestion for personal document %s (%s)",
+                document_id,
+                type(error).__name__,
+            )
     return document_response(document)
 
 

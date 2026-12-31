@@ -145,6 +145,34 @@ class WorkerTests(unittest.TestCase):
         self.qdrant.upsert.assert_not_called()
         self.qdrant.delete.assert_called_once()
 
+    def test_worker_batches_qdrant_upserts(self):
+        chunk_count = worker.QDRANT_UPSERT_BATCH_SIZE + 5
+        chunks = [f"policy chunk {index}" for index in range(chunk_count)]
+        vectors = [[0.1] * 768 for _ in chunks]
+        sparse_vector = models.SparseVector(indices=[1], values=[1.0])
+        s3 = Mock()
+        s3.get_object.return_value = {"Body": io.BytesIO(b"policy text")}
+        self.qdrant.count.return_value = SimpleNamespace(count=chunk_count)
+
+        with (
+            patch.object(worker, "get_database", return_value=self.database),
+            patch.object(worker, "get_s3_client", return_value=s3),
+            patch.object(worker, "get_qdrant_client", return_value=self.qdrant),
+            patch.object(worker, "_ensure_collection"),
+            patch("backend.rag.fetch_files.read_document", return_value="policy text"),
+            patch("backend.rag.embeddings.clean_and_split_paragraphs", return_value=chunks),
+            patch("backend.rag.embeddings.embed_chunks", return_value=vectors),
+            patch("backend.rag.store_embedding_to_db.to_sparse_vector", return_value=sparse_vector),
+        ):
+            worker.process_job(self.job)
+
+        self.assertEqual(self.qdrant.upsert.call_count, 2)
+        self.assertEqual(
+            [len(c.kwargs["points"]) for c in self.qdrant.upsert.call_args_list],
+            [worker.QDRANT_UPSERT_BATCH_SIZE, 5],
+        )
+        self.assertEqual(self.database.documents.record["ingestion_status"], "indexed")
+
 
 if __name__ == "__main__":
     unittest.main()

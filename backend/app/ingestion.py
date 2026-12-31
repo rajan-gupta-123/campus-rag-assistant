@@ -23,6 +23,7 @@ def job_response(job: dict) -> dict:
         "document_id": str(job["document_id"]),
         "status": job["status"],
         "current_stage": job.get("current_stage"),
+        "status_message": job.get("status_message"),
         "progress": job.get("progress", 0),
         "stages": job["stages"],
         "total_chunks": job.get("total_chunks", 0),
@@ -49,6 +50,7 @@ def enqueue_ingestion(
         "triggered_by": user_id,
         "status": "queued",
         "current_stage": None,
+        "status_message": None,
         "progress": 0,
         "stages": [
             {"name": name, "status": "pending", "duration_ms": None}

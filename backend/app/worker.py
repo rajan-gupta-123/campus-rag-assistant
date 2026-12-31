@@ -16,6 +16,19 @@ from backend.app.ingestion import STAGES
 from backend.app.services import get_qdrant_client, get_s3_client
 
 logger = logging.getLogger(__name__)
+QDRANT_UPSERT_BATCH_SIZE = 100
+
+
+def _set_status_message(job_id: ObjectId, message: str | None):
+    get_database().ingestion_jobs.update_one(
+        {"_id": job_id, "status": "processing"},
+        {
+            "$set": {
+                "status_message": message,
+                "updated_at": datetime.now(timezone.utc),
+            }
+        },
+    )
 
 
 def _update_stage(job_id: ObjectId, stage_name: str, stage_status: str, duration_ms: int | None):
@@ -35,6 +48,7 @@ def _update_stage(job_id: ObjectId, stage_name: str, stage_status: str, duration
         {
             "$set": {
                 "current_stage": stage_name,
+                "status_message": None,
                 "stages": stages,
                 "progress": round(completed / len(STAGES) * 100),
                 "lease_until": datetime.now(timezone.utc) + timedelta(minutes=10),
@@ -185,9 +199,27 @@ def process_job(job: dict) -> None:
 
         active_stage = "embedding"
         started = time.perf_counter()
-        from backend.rag.embeddings import embed_chunks
+        from backend.rag.embeddings import EMBEDDING_BATCH_SIZE, embed_chunks
 
-        vectors = embed_chunks(chunks)
+        total_batches = (len(chunks) + EMBEDDING_BATCH_SIZE - 1) // EMBEDDING_BATCH_SIZE
+        _set_status_message(job_id, f"Embedding chunks (0/{total_batches})...")
+
+        def on_embed_progress(batch_index: int, batches: int):
+            _set_status_message(job_id, f"Embedding chunks ({batch_index}/{batches})...")
+
+        def on_embed_retry(_attempt: int, _max_retries: int, _wait_seconds: float, status_code: int | None):
+            message = (
+                "High demand — waiting briefly before continuing..."
+                if status_code == 429
+                else "Temporary service delay — retrying..."
+            )
+            _set_status_message(job_id, message)
+
+        vectors = embed_chunks(
+            chunks,
+            on_progress=on_embed_progress,
+            on_retry=on_embed_retry,
+        )
         _update_stage(job_id, active_stage, "completed", round((time.perf_counter() - started) * 1000))
 
         active_stage = "vector_storage"
@@ -230,11 +262,13 @@ def process_job(job: dict) -> None:
                 )
             )
         qdrant = get_qdrant_client()
-        qdrant.upsert(
-            collection_name=get_settings().qdrant_collection,
-            points=points,
-            wait=True,
-        )
+        collection_name = get_settings().qdrant_collection
+        for start in range(0, len(points), QDRANT_UPSERT_BATCH_SIZE):
+            qdrant.upsert(
+                collection_name=collection_name,
+                points=points[start : start + QDRANT_UPSERT_BATCH_SIZE],
+                wait=True,
+            )
         _update_stage(job_id, active_stage, "completed", round((time.perf_counter() - started) * 1000))
 
         active_stage = "finalization"
@@ -270,6 +304,7 @@ def process_job(job: dict) -> None:
                         "$set": {
                             "status": "completed",
                             "current_stage": "finalization",
+                            "status_message": None,
                             "progress": 100,
                             "stages": completed_stages,
                             "total_chunks": len(chunks),
@@ -316,6 +351,7 @@ def process_job(job: dict) -> None:
                 "$set": {
                     "status": "failed",
                     "current_stage": active_stage,
+                    "status_message": None,
                     "error_message": f"Ingestion failed during {active_stage.replace('_', ' ')}. Verify service availability and retry.",
                     "completed_at": now,
                     "updated_at": now,

@@ -155,11 +155,13 @@ export default function DocumentsPage({
         <div className="panel-footer">
           <span>
             {hub === 'personal'
-              ? 'Your uploads and assistant results are private to your account.'
+              ? 'Your uploads are indexed automatically and stay private to your account.'
               : 'University documents are shared with all users; administrators manage indexing.'}
           </span>
           {onNavigateToIngestion && (
-            <button className="button button-outline" onClick={onNavigateToIngestion}>Proceed to RAG ingestion →</button>
+            <button className="button button-outline" onClick={onNavigateToIngestion}>
+              {hub === 'personal' ? 'View ingestion status →' : 'Proceed to RAG ingestion →'}
+            </button>
           )}
         </div>
       </section>

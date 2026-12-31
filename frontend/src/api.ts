@@ -51,6 +51,7 @@ export interface IngestionJob {
   document_id: string
   status: "queued" | "processing" | "completed" | "failed"
   current_stage: string | null
+  status_message?: string | null
   progress: number
   stages: { name: string; status: string; duration_ms: number | null }[]
   total_chunks: number
