@@ -47,6 +47,7 @@ function pageFromHash(): Page {
 
 export default function App() {
   const [user, setUser] = useState<User | null>(null)
+  const [pendingApprovals, setPendingApprovals] = useState(0)
   const [sessionChecked, setSessionChecked] = useState(false)
   const [page, setPage] = useState<Page>(pageFromHash)
   const [loginError, setLoginError] = useState('')
@@ -98,12 +99,35 @@ export default function App() {
     }
   }
 
+  useEffect(() => {
+    if (user?.role !== 'admin') return
+    let active = true
+    api.accountApprovals()
+      .then(({ requests }) => {
+        if (active) {
+          setPendingApprovals(requests.filter((item) => item.status === 'pending').length)
+        }
+      })
+      .catch(() => {
+        // Ignore badge fetch errors; the approvals page surfaces errors directly.
+      })
+    return () => { active = false }
+  }, [user, page])
+
   const onLogout = async () => {
     setLogoutBusy(true)
     try {
       await api.logout()
     } finally {
+      try {
+        Object.keys(window.sessionStorage)
+          .filter((key) => key.startsWith('scholarvault.chat.'))
+          .forEach((key) => window.sessionStorage.removeItem(key))
+      } catch {
+        // Ignore storage errors on sign-out.
+      }
       setUser(null)
+      setPendingApprovals(0)
       setLogoutBusy(false)
       navigate('login')
     }
@@ -178,7 +202,13 @@ export default function App() {
               key={item.id}
               onClick={() => navigate(item.id)}
             >
-              <span className="nav-icon" aria-hidden="true">{item.icon}</span>{item.label}
+              <span className="nav-icon" aria-hidden="true">{item.icon}</span>
+              <span>{item.label}</span>
+              {item.id === 'account-approvals' && pendingApprovals > 0 && (
+                <span className="nav-badge" aria-label={`${pendingApprovals} pending`}>
+                  {pendingApprovals > 99 ? '99+' : pendingApprovals}
+                </span>
+              )}
             </button>
           ))}
         </nav>
@@ -201,9 +231,15 @@ export default function App() {
         </div>
       </aside>
       <main className="main-content">
-        {activePage === 'personal-assistant' && <AssistantPage hub="personal" />}
-        {activePage === 'university-assistant' && <AssistantPage hub="university" />}
-        {activePage === 'account-approvals' && admin && <AccountApprovalsPage />}
+        {activePage === 'personal-assistant' && (
+          <AssistantPage key={`${user.id}:personal`} hub="personal" userId={user.id} userName={user.name} />
+        )}
+        {activePage === 'university-assistant' && (
+          <AssistantPage key={`${user.id}:university`} hub="university" userId={user.id} userName={user.name} />
+        )}
+        {activePage === 'account-approvals' && admin && (
+          <AccountApprovalsPage onPendingCountChange={setPendingApprovals} />
+        )}
         {activePage === 'personal-documents' && (
           <DocumentsPage
             hub="personal"

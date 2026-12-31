@@ -220,17 +220,17 @@ class RagPipelineTests(unittest.TestCase):
         )
 
     def test_query_rewriter_requests_only_a_constrained_query_rewrite(self):
-        response = SimpleNamespace(output_text="Hrithik Roshan birth date")
+        response = SimpleNamespace(text="Hrithik Roshan birth date")
         client = Mock()
-        client.responses.create.return_value = response
+        client.models.generate_content.return_value = response
 
-        with patch("backend.rag.query_llm.OpenAI", return_value=client):
+        with patch("backend.rag.query_llm.genai.Client", return_value=client):
             rewritten = query_llm("When was Hrithik Roshan born?")
 
         self.assertEqual(rewritten, "Hrithik Roshan birth date")
-        request = client.responses.create.call_args.kwargs
-        self.assertIn("Do not answer the", request["instructions"])
-        self.assertIn("When was Hrithik Roshan born?", request["input"])
+        request = client.models.generate_content.call_args.kwargs
+        self.assertIn("Do not answer the", request["config"].system_instruction)
+        self.assertIn("When was Hrithik Roshan born?", request["contents"])
 
     def test_cleaner_groups_paragraphs_and_keeps_headings_with_content(self):
         self.assertEqual(
@@ -280,6 +280,7 @@ class RagPipelineTests(unittest.TestCase):
     <w:p><w:pPr><w:pStyle w:val="Heading1"/></w:pPr><w:r><w:t>Biography</w:t></w:r></w:p>
     <w:p><w:r><w:t>First paragraph.</w:t></w:r></w:p>
     <w:p><w:r><w:t>1. Career</w:t></w:r></w:p>
+    <w:p><w:r><w:t>2. Submit the completed exam form before the deadline.</w:t></w:r></w:p>
   </w:body>
 </w:document>
 """
@@ -290,8 +291,145 @@ class RagPipelineTests(unittest.TestCase):
 
             self.assertEqual(
                 read_document(document_path),
-                "# Biography\n\nFirst paragraph.\n\n# 1. Career",
+                "# Biography\n\nFirst paragraph.\n\n# 1. Career\n\n"
+                "2. Submit the completed exam form before the deadline.",
             )
+
+    def test_read_document_preserves_docx_tables_as_markdown(self):
+        document_xml = """\
+<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+  <w:body>
+    <w:p><w:pPr><w:pStyle w:val="Heading1"/></w:pPr><w:r><w:t>Schedule</w:t></w:r></w:p>
+    <w:tbl>
+      <w:tr>
+        <w:tc><w:p><w:r><w:t>Course</w:t></w:r></w:p></w:tc>
+        <w:tc><w:p><w:r><w:t>Credits</w:t></w:r></w:p></w:tc>
+      </w:tr>
+      <w:tr>
+        <w:tc><w:p><w:r><w:t>Algorithms</w:t></w:r></w:p></w:tc>
+        <w:tc><w:p><w:r><w:t>4</w:t></w:r></w:p></w:tc>
+      </w:tr>
+    </w:tbl>
+  </w:body>
+</w:document>
+"""
+        with TemporaryDirectory() as directory:
+            document_path = Path(directory) / "schedule.docx"
+            with ZipFile(document_path, "w") as document:
+                document.writestr("word/document.xml", document_xml)
+
+            extracted = read_document(document_path)
+            self.assertEqual(
+                extracted,
+                "# Schedule\n\n| Course | Credits |\n| --- | --- |\n| Algorithms | 4 |",
+            )
+            self.assertEqual(
+                embeddings.clean_and_split_paragraphs(extracted),
+                ["# Schedule\n\n| Course | Credits |\n| --- | --- |\n| Algorithms | 4 |"],
+            )
+
+    def test_read_document_handles_utf8_bom_and_cp1252_text_files(self):
+        with TemporaryDirectory() as directory:
+            bom_path = Path(directory) / "bom.txt"
+            bom_path.write_bytes("Hello campus".encode("utf-8-sig"))
+            self.assertEqual(read_document(bom_path), "Hello campus")
+
+            cp1252_path = Path(directory) / "win.txt"
+            cp1252_path.write_bytes("Smart \u201cquotes\u201d \u2014 test".encode("cp1252"))
+            self.assertEqual(read_document(cp1252_path), "Smart \u201cquotes\u201d \u2014 test")
+
+    def test_embeddings_set_matching_gemini_task_types(self):
+        fake_response = SimpleNamespace(
+            embeddings=[SimpleNamespace(values=[0.1] * embeddings.EMBEDDING_DIMENSION)]
+        )
+        fake_client = SimpleNamespace(
+            models=SimpleNamespace(embed_content=Mock(return_value=fake_response))
+        )
+        with patch.object(embeddings, "client", fake_client):
+            embeddings.embed_chunks(["document chunk"])
+            doc_config = fake_client.models.embed_content.call_args.kwargs["config"]
+            self.assertEqual(doc_config.task_type, "RETRIEVAL_DOCUMENT")
+            self.assertEqual(doc_config.output_dimensionality, embeddings.EMBEDDING_DIMENSION)
+
+            embeddings.create_embedding("user question")
+            query_config = fake_client.models.embed_content.call_args.kwargs["config"]
+            self.assertEqual(query_config.task_type, "RETRIEVAL_QUERY")
+            self.assertEqual(query_config.output_dimensionality, embeddings.EMBEDDING_DIMENSION)
+
+    def test_embed_chunks_batches_requests_and_preserves_order(self):
+        chunks = [f"chunk {index}" for index in range(embeddings.EMBEDDING_BATCH_SIZE + 5)]
+
+        def fake_embed_content(*, model, contents, config):
+            return SimpleNamespace(
+                embeddings=[
+                    SimpleNamespace(
+                        values=[float(int(text.split()[1]))] * embeddings.EMBEDDING_DIMENSION
+                    )
+                    for text in contents
+                ]
+            )
+
+        fake_client = SimpleNamespace(
+            models=SimpleNamespace(embed_content=Mock(side_effect=fake_embed_content))
+        )
+        with patch.object(embeddings, "client", fake_client):
+            vectors = embeddings.embed_chunks(chunks)
+
+        self.assertEqual(fake_client.models.embed_content.call_count, 2)
+        self.assertEqual(len(vectors), len(chunks))
+        self.assertEqual(
+            [len(c.kwargs["contents"]) for c in fake_client.models.embed_content.call_args_list],
+            [embeddings.EMBEDDING_BATCH_SIZE, 5],
+        )
+        self.assertEqual([vector[0] for vector in vectors], [float(i) for i in range(len(chunks))])
+
+    def test_embed_chunks_retries_transient_errors(self):
+        ok_response = SimpleNamespace(
+            embeddings=[SimpleNamespace(values=[0.5] * embeddings.EMBEDDING_DIMENSION)]
+        )
+        fake_client = SimpleNamespace(
+            models=SimpleNamespace(
+                embed_content=Mock(side_effect=[TimeoutError("slow"), ok_response])
+            )
+        )
+        with (
+            patch.object(embeddings, "client", fake_client),
+            patch("backend.rag.embeddings.time.sleep") as sleep,
+        ):
+            vectors = embeddings.embed_chunks(["retry chunk"])
+
+        self.assertEqual(len(vectors), 1)
+        self.assertEqual(fake_client.models.embed_content.call_count, 2)
+        sleep.assert_called_once_with(embeddings.EMBEDDING_RETRY_BASE_SECONDS)
+
+    def test_embed_chunks_reports_progress_and_retry_callbacks(self):
+        ok_response = SimpleNamespace(
+            embeddings=[SimpleNamespace(values=[0.5] * embeddings.EMBEDDING_DIMENSION)]
+        )
+        fake_client = SimpleNamespace(
+            models=SimpleNamespace(
+                embed_content=Mock(side_effect=[TimeoutError("slow"), ok_response])
+            )
+        )
+        progress_calls = []
+        retry_calls = []
+        with (
+            patch.object(embeddings, "client", fake_client),
+            patch("backend.rag.embeddings.time.sleep"),
+        ):
+            embeddings.embed_chunks(
+                ["retry chunk"],
+                on_progress=lambda batch, total: progress_calls.append((batch, total)),
+                on_retry=lambda attempt, max_r, wait, code: retry_calls.append(
+                    (attempt, max_r, wait, code)
+                ),
+            )
+
+        self.assertEqual(progress_calls, [(1, 1)])
+        self.assertEqual(
+            retry_calls,
+            [(1, embeddings.EMBEDDING_MAX_RETRIES, embeddings.EMBEDDING_RETRY_BASE_SECONDS, None)],
+        )
 
     def test_embedding_api_errors_propagate(self):
         failing_client = SimpleNamespace(
@@ -433,20 +571,20 @@ class RagPipelineTests(unittest.TestCase):
         self.assertEqual(build_context([]), "")
 
     def test_llm_receives_context_and_returns_generated_text(self):
-        response = SimpleNamespace(output_text="Hrithik Roshan is 52.")
+        response = SimpleNamespace(text="Hrithik Roshan is 52.")
         client = Mock()
-        client.responses.create.return_value = response
+        client.models.generate_content.return_value = response
 
-        with patch("backend.rag.generate_user_response.OpenAI", return_value=client):
+        with patch("backend.rag.generate_user_response.genai.Client", return_value=client):
             answer = call_llm(
                 "How old is Hrithik Roshan?",
                 "[Source: hrithik-roshan-bio, Paragraph 1]\nBorn 10 January 1974.",
             )
 
         self.assertEqual(answer, "Hrithik Roshan is 52.")
-        request = client.responses.create.call_args.kwargs
-        self.assertIn("Current date and local time:", request["input"])
-        self.assertIn("Born 10 January 1974.", request["input"])
+        request = client.models.generate_content.call_args.kwargs
+        self.assertIn("Current date and local time:", request["contents"])
+        self.assertIn("Born 10 January 1974.", request["contents"])
 
 
 if __name__ == "__main__":

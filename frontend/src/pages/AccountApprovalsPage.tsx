@@ -6,7 +6,11 @@ type Filter = 'all' | AccountApproval['status']
 
 const filters: Filter[] = ['all', 'pending', 'approved', 'denied']
 
-export default function AccountApprovalsPage() {
+export default function AccountApprovalsPage({
+  onPendingCountChange,
+}: {
+  onPendingCountChange?: (count: number) => void
+}) {
   const [requests, setRequests] = useState<AccountApproval[]>([])
   const [filter, setFilter] = useState<Filter>('all')
   const [search, setSearch] = useState('')
@@ -18,14 +22,17 @@ export default function AccountApprovalsPage() {
   useEffect(() => {
     let active = true
     api.accountApprovals().then(({ requests: items }) => {
-      if (active) setRequests(items)
+      if (active) {
+        setRequests(items)
+        onPendingCountChange?.(items.filter((item) => item.status === 'pending').length)
+      }
     }).catch((requestError) => {
       if (active) setError(requestError instanceof Error ? requestError.message : 'Could not load account requests.')
     }).finally(() => {
       if (active) setLoading(false)
     })
     return () => { active = false }
-  }, [reload])
+  }, [reload, onPendingCountChange])
 
   const retryLoading = () => {
     setLoading(true)
@@ -40,9 +47,13 @@ export default function AccountApprovalsPage() {
       const response = decision === 'approve'
         ? await api.approveAccountRequest(requestId)
         : await api.denyAccountRequest(requestId)
-      setRequests((current) => current.map((item) =>
-        item.request_id === requestId ? response.request : item,
-      ))
+      setRequests((current) => {
+        const next = current.map((item) =>
+          item.request_id === requestId ? response.request : item,
+        )
+        onPendingCountChange?.(next.filter((item) => item.status === 'pending').length)
+        return next
+      })
     } catch (requestError) {
       setError(requestError instanceof Error ? requestError.message : 'Could not update this account request.')
     } finally {

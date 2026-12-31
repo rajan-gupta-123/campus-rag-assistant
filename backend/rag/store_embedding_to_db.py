@@ -16,6 +16,8 @@ from qdrant_client.models import (
 
 from .embeddings import EMBEDDING_DIMENSION
 
+QDRANT_UPSERT_BATCH_SIZE = 100
+
 
 def to_sparse_vector(text: str) -> models.SparseVector:
     tokens = re.findall(r"\w+", text.lower())
@@ -119,7 +121,11 @@ def store_data_to_embeddings(
             )
         )
 
-    qdrant_client.upsert(collection_name=collection_name, points=points)
+    for start in range(0, len(points), QDRANT_UPSERT_BATCH_SIZE):
+        qdrant_client.upsert(
+            collection_name=collection_name,
+            points=points[start : start + QDRANT_UPSERT_BATCH_SIZE],
+        )
     qdrant_client.delete(
         collection_name=collection_name,
         points_selector=Filter(

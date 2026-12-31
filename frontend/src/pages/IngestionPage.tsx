@@ -116,7 +116,7 @@ export default function IngestionPage({ hub }: { hub: HubScope }) {
                       <strong>{document?.filename ?? 'Document'}</strong>
                       <small>{job.status === 'queued'
                         ? 'Waiting for worker'
-                        : `Current stage: ${job.current_stage?.replaceAll('_', ' ') ?? 'starting'}`}</small>
+                        : job.status_message || `Current stage: ${job.current_stage?.replaceAll('_', ' ') ?? 'starting'}`}</small>
                     </div>
                     <StatusBadge tone="warn">{`${job.status} · ${job.progress}%`}</StatusBadge>
                   </div>
