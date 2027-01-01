@@ -11,9 +11,9 @@ function serviceLabel(name: string) {
     mongodb: 'MongoDB',
     qdrant: 'Qdrant Vector DB',
     api: 'API Server',
-    gemini: 'Google Gemini',
+    gemini: 'Embedding Model',
   }
-  return labels[name] ?? 'OpenAI'
+  return labels[name] ?? 'LLM'
 }
 
 function serviceIcon(name: string) {

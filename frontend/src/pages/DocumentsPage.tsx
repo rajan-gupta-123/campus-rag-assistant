@@ -143,6 +143,29 @@ export default function DocumentsPage({
     }
   }
 
+  const hasPendingOrFailed = useMemo(
+    () => documents.some(
+      (document) => document.upload_status === 'uploaded' && ['pending', 'failed', 'queued', 'processing'].includes(document.ingestion_status),
+    ),
+    [documents],
+  )
+
+  const proceedToIngestion = () => {
+    if (!onNavigateToIngestion) return
+    if (hub === 'university' && currentSessionDocuments.length === 0 && !hasPendingOrFailed) {
+      setMessage('')
+      setError('Please upload at least one file before proceeding to RAG ingestion.')
+      return
+    }
+    if (hub === 'personal' && documents.length === 0) {
+      setMessage('')
+      setError('Please upload at least one file before viewing ingestion status.')
+      return
+    }
+    setError('')
+    onNavigateToIngestion()
+  }
+
   return (
     <>
       <PageHeading
@@ -246,7 +269,7 @@ export default function DocumentsPage({
               : 'University documents are shared with all users; administrators manage indexing.'}
           </span>
           {onNavigateToIngestion && (
-            <button className="button button-outline" onClick={onNavigateToIngestion}>
+            <button className="button button-outline" type="button" onClick={proceedToIngestion}>
               {hub === 'personal' ? 'View ingestion status →' : 'Proceed to RAG ingestion →'}
             </button>
           )}
