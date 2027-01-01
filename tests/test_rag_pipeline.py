@@ -11,7 +11,7 @@ from backend.rag.fetch_files import fetch_files, read_document
 from backend.rag.generate_user_response import call_llm
 from backend.rag.main import answer_question, ingest_documents, main
 from backend.rag.query_llm import query_llm
-from backend.rag.store_embedding_to_db import store_data_to_embeddings
+from backend.rag.store_embedding_to_db import store_data_to_embeddings, to_sparse_vector
 
 
 class FakeQdrantClient:
@@ -487,6 +487,34 @@ class RagPipelineTests(unittest.TestCase):
         self.assertEqual([point.id for point in client.points], first_ids)
         self.assertEqual(len(client.points), len(chunks))
         self.assertTrue(all(point.vector["keywords"].indices for point in client.points))
+
+    def test_to_sparse_vector_filters_stopwords_and_applies_bm25_weighting(self):
+        filtered = to_sparse_vector("the and of shuttle")
+        only_term = to_sparse_vector("shuttle")
+        self.assertEqual(filtered.indices, only_term.indices)
+
+        # Fallback keeps tokens when input contains only stopwords.
+        fallback = to_sparse_vector("the and")
+        self.assertTrue(fallback.indices)
+
+        # Term frequency saturates sub-linearly instead of scaling 10x.
+        once = to_sparse_vector("shuttle")
+        ten_times = to_sparse_vector(" ".join(["shuttle"] * 10))
+        self.assertLess(ten_times.values[0], once.values[0] * 3.0)
+        self.assertGreater(ten_times.values[0], once.values[0])
+
+        # Short chunk gets higher BM25 weight than a long chunk with the same term count.
+        shuttle_idx = only_term.indices[0]
+        short_doc = to_sparse_vector("shuttle fee")
+        long_doc = to_sparse_vector("shuttle fee " + " ".join(f"word{i}" for i in range(300)))
+        self.assertGreater(
+            dict(zip(short_doc.indices, short_doc.values))[shuttle_idx],
+            dict(zip(long_doc.indices, long_doc.values))[shuttle_idx],
+        )
+
+        # Query vectors assign uniform 1.0 weight per unique non-stopword term.
+        query_vec = to_sparse_vector("shuttle shuttle fee", is_query=True)
+        self.assertEqual(query_vec.values, [1.0, 1.0])
 
     def test_search_fuses_dense_and_sparse_results_with_rrf(self):
         client = FakeQdrantClient()

@@ -72,7 +72,7 @@ def chat(payload: ChatRequest, user=Depends(current_user)):
         ).points
         sparse = qdrant.query_points(
             collection_name=get_settings().qdrant_collection,
-            query=to_sparse_vector(search_text),
+            query=to_sparse_vector(search_text, is_query=True),
             using="keywords",
             query_filter=query_filter,
             with_payload=True,

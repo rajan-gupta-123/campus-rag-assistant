@@ -25,7 +25,7 @@ def query(
     )
     sparse_results = qdrant_client.query_points(
         collection_name=f"{base_collection_name}_keyword",
-        query=to_sparse_vector(user_query),
+        query=to_sparse_vector(user_query, is_query=True),
         with_payload=True,
         using="keywords",
         limit=SEARCH_LIMIT,

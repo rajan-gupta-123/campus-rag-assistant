@@ -19,15 +19,49 @@ from .embeddings import EMBEDDING_DIMENSION
 QDRANT_UPSERT_BATCH_SIZE = 100
 
 
-def to_sparse_vector(text: str) -> models.SparseVector:
-    tokens = re.findall(r"\w+", text.lower())
-    counts = {}
+SPARSE_VECTOR_BUCKETS = 100_000
+BM25_K1 = 1.5
+BM25_B = 0.75
+BM25_AVGDL = 250.0
+_STOPWORDS = frozenset({
+    "a", "an", "and", "are", "as", "at", "be", "but", "by", "for", "from",
+    "has", "have", "he", "her", "hers", "him", "his", "how", "i", "in", "into",
+    "is", "it", "its", "me", "my", "no", "not", "of", "on", "or", "our", "out",
+    "she", "so", "than", "that", "the", "their", "them", "then", "there",
+    "these", "they", "this", "to", "up", "us", "was", "we", "were", "what",
+    "when", "where", "which", "who", "will", "with", "would", "you", "your",
+})
+
+
+def to_sparse_vector(text: str, *, is_query: bool = False) -> models.SparseVector:
+    raw_tokens = re.findall(r"\w+", text.lower())
+    tokens = [
+        token
+        for token in raw_tokens
+        if token not in _STOPWORDS and (len(token) > 1 or token.isdigit())
+    ]
+    if not tokens:
+        tokens = raw_tokens
+
+    term_counts: dict[str, int] = {}
     for token in tokens:
+        term_counts[token] = term_counts.get(token, 0) + 1
+
+    doc_length = len(tokens)
+    length_norm = BM25_K1 * (1.0 - BM25_B + BM25_B * (doc_length / BM25_AVGDL))
+
+    counts: dict[int, float] = {}
+    for token, tf in term_counts.items():
+        if is_query:
+            weight = 1.0
+        else:
+            weight = (tf * (BM25_K1 + 1.0)) / (tf + length_norm)
         idx = int.from_bytes(
             hashlib.blake2b(token.encode("utf-8"), digest_size=8).digest(),
             "big",
-        ) % 100_000
-        counts[idx] = counts.get(idx, 0.0) + 1.0
+        ) % SPARSE_VECTOR_BUCKETS
+        counts[idx] = counts.get(idx, 0.0) + weight
+
     indices = sorted(counts)
     return models.SparseVector(
         indices=indices,
