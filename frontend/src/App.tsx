@@ -121,7 +121,9 @@ export default function App() {
     } finally {
       try {
         Object.keys(window.sessionStorage)
-          .filter((key) => key.startsWith('scholarvault.chat.'))
+          .filter((key) =>
+            key.startsWith('scholarvault.chat.') || key.startsWith('scholarvault.session-uploads.'),
+          )
           .forEach((key) => window.sessionStorage.removeItem(key))
       } catch {
         // Ignore storage errors on sign-out.
@@ -180,6 +182,7 @@ export default function App() {
           { id: 'health', label: 'System Health', icon: '⌁' },
           { id: 'university-ingestion', label: 'RAG Ingestion', icon: '⌘' },
           { id: 'university-assistant', label: 'AI Assistant', icon: '▣' },
+          { id: 'account-approvals', label: 'Account Approvals', icon: '✓' },
         ]
       : [
           { id: 'university-assistant', label: 'AI Assistant', icon: '▣' },
@@ -242,14 +245,18 @@ export default function App() {
         )}
         {activePage === 'personal-documents' && (
           <DocumentsPage
+            key={`${user.id}:personal-documents`}
             hub="personal"
+            userId={user.id}
             canDelete
             onNavigateToIngestion={() => navigate('personal-ingestion')}
           />
         )}
         {activePage === 'university-documents' && admin && (
           <DocumentsPage
+            key={`${user.id}:university-documents`}
             hub="university"
+            userId={user.id}
             canDelete
             onNavigateToIngestion={() => navigate('university-ingestion')}
           />
