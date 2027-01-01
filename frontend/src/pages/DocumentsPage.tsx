@@ -5,17 +5,54 @@ import { PageHeading } from '../components/PageHeading'
 import { StatusBadge } from '../components/StatusBadge'
 import { formatBytes, formatDate, toneForStatus } from '../utils'
 
+type HistoryRange = '90d' | 'all'
+
+function getSessionUploadsKey(userId: string, hub: HubScope): string {
+  return `scholarvault.session-uploads.${userId}.${hub}`
+}
+
+function loadSessionUploadIds(storageKey: string): string[] {
+  try {
+    const raw = window.sessionStorage.getItem(storageKey)
+    if (!raw) return []
+    const parsed: unknown = JSON.parse(raw)
+    return Array.isArray(parsed) ? parsed.filter((id): id is string => typeof id === 'string') : []
+  } catch {
+    return []
+  }
+}
+
+function saveSessionUploadIds(storageKey: string, ids: string[]): void {
+  try {
+    if (ids.length === 0) {
+      window.sessionStorage.removeItem(storageKey)
+    } else {
+      window.sessionStorage.setItem(storageKey, JSON.stringify(ids))
+    }
+  } catch {
+    // Ignore storage quota or privacy-mode errors.
+  }
+}
+
 export default function DocumentsPage({
   onNavigateToIngestion,
   canDelete,
   hub,
+  userId,
 }: {
   onNavigateToIngestion?: () => void
   canDelete: boolean
   hub: HubScope
+  userId: string
 }) {
+  const storageKey = getSessionUploadsKey(userId, hub)
   const [documents, setDocuments] = useState<DocumentRecord[]>([])
+  const [sessionUploadIds, setSessionUploadIds] = useState<string[]>(() => loadSessionUploadIds(storageKey))
   const [filter, setFilter] = useState('')
+  const [historyOpen, setHistoryOpen] = useState(false)
+  const [historySearch, setHistorySearch] = useState('')
+  const [historyRange, setHistoryRange] = useState<HistoryRange>('90d')
+  const [historyAnchorTime] = useState(() => Date.now())
   const [busy, setBusy] = useState(false)
   const [dragging, setDragging] = useState(false)
   const [message, setMessage] = useState('')
@@ -36,10 +73,33 @@ export default function DocumentsPage({
     return () => { active = false }
   }, [hub])
 
-  const visible = useMemo(
-    () => documents.filter((document) => document.filename.toLowerCase().includes(filter.toLowerCase())),
-    [documents, filter],
+  const sessionIdSet = useMemo(() => new Set(sessionUploadIds), [sessionUploadIds])
+
+  const currentSessionDocuments = useMemo(
+    () => documents.filter((document) => sessionIdSet.has(document.document_id)),
+    [documents, sessionIdSet],
   )
+
+  const olderDocuments = useMemo(
+    () => documents.filter((document) => !sessionIdSet.has(document.document_id)),
+    [documents, sessionIdSet],
+  )
+
+  const visible = useMemo(
+    () => currentSessionDocuments.filter((document) =>
+      document.filename.toLowerCase().includes(filter.toLowerCase())),
+    [currentSessionDocuments, filter],
+  )
+
+  const visibleHistory = useMemo(() => {
+    const searchTerm = historySearch.trim().toLowerCase()
+    const cutoff = historyRange === '90d' ? historyAnchorTime - 90 * 24 * 60 * 60 * 1000 : 0
+    return olderDocuments.filter((document) => {
+      if (searchTerm && !document.filename.toLowerCase().includes(searchTerm)) return false
+      if (cutoff && new Date(document.uploaded_at).getTime() < cutoff) return false
+      return true
+    })
+  }, [olderDocuments, historySearch, historyRange, historyAnchorTime])
 
   const upload = async (files: FileList | null) => {
     if (!files?.length) return
@@ -47,7 +107,16 @@ export default function DocumentsPage({
     setMessage('')
     setError('')
     try {
-      for (const file of Array.from(files)) await api.upload(file, hub)
+      const uploadedIds: string[] = []
+      for (const file of Array.from(files)) {
+        const created = await api.upload(file, hub)
+        uploadedIds.push(created.document_id)
+      }
+      setSessionUploadIds((previous) => {
+        const next = Array.from(new Set([...previous, ...uploadedIds]))
+        saveSessionUploadIds(storageKey, next)
+        return next
+      })
       setMessage(`${files.length} file${files.length === 1 ? '' : 's'} uploaded successfully.`)
       await refresh()
     } catch (reason) {
@@ -62,6 +131,11 @@ export default function DocumentsPage({
     setError('')
     try {
       await api.removeDocument(document.document_id)
+      setSessionUploadIds((previous) => {
+        const next = previous.filter((id) => id !== document.document_id)
+        saveSessionUploadIds(storageKey, next)
+        return next
+      })
       await refresh()
     } catch (reason) {
       setError(reason instanceof Error ? reason.message : 'Document cleanup is pending.')
@@ -113,20 +187,33 @@ export default function DocumentsPage({
       )}
       <section className="panel document-panel">
         <div className="panel-heading">
-          <h2>Uploaded files <span className="count-badge">{documents.length}</span></h2>
-          <input
-            className="filter-input"
-            value={filter}
-            onChange={(event) => setFilter(event.target.value)}
-            placeholder="⌕  Filter uploaded files"
-            aria-label="Filter uploaded files"
-          />
+          <h2>Uploaded files <span className="count-badge">{currentSessionDocuments.length}</span></h2>
+          <div className="heading-actions">
+            <input
+              className="filter-input"
+              value={filter}
+              onChange={(event) => setFilter(event.target.value)}
+              placeholder="⌕  Filter uploaded files"
+              aria-label="Filter uploaded files"
+            />
+            <button
+              className="button button-outline"
+              type="button"
+              onClick={() => setHistoryOpen(true)}
+            >
+              ↺ Upload history{olderDocuments.length ? ` (${olderDocuments.length})` : ''}
+            </button>
+          </div>
         </div>
         {!visible.length
           ? (
               <div className="empty-state">
-                <h3>{documents.length ? 'No matching documents' : 'No documents uploaded yet'}</h3>
-                <p>Upload an approved TXT or DOCX file to start building {hub === 'personal' ? 'your private study library' : 'the university library'}.</p>
+                <h3>{currentSessionDocuments.length ? 'No matching documents' : 'No files uploaded in this session yet'}</h3>
+                <p>
+                  {olderDocuments.length
+                    ? 'Older uploaded files are tucked away in Upload history so your workspace stays clean.'
+                    : `Upload an approved TXT or DOCX file to start building ${hub === 'personal' ? 'your private study library' : 'the university library'}.`}
+                </p>
               </div>
             )
           : (
@@ -165,6 +252,129 @@ export default function DocumentsPage({
           )}
         </div>
       </section>
+
+      {historyOpen && (
+        <div
+          className="modal-backdrop"
+          role="presentation"
+          onClick={() => setHistoryOpen(false)}
+        >
+          <div
+            className="modal-dialog history-modal"
+            role="dialog"
+            aria-modal="true"
+            aria-labelledby="upload-history-title"
+            onClick={(event) => event.stopPropagation()}
+          >
+            <div className="modal-header">
+              <div className="modal-title-group">
+                <span className="file-icon" aria-hidden="true">▤</span>
+                <div>
+                  <h2 id="upload-history-title">Upload history</h2>
+                  <p>Browse older .txt and .docx files uploaded in this hub.</p>
+                </div>
+              </div>
+              <button
+                className="icon-button modal-close"
+                type="button"
+                aria-label="Close upload history"
+                onClick={() => setHistoryOpen(false)}
+              >
+                ×
+              </button>
+            </div>
+
+            <div className="history-toolbar">
+              <div className="history-field">
+                <label htmlFor="history-search">Search older files</label>
+                <input
+                  id="history-search"
+                  className="filter-input history-search-input"
+                  value={historySearch}
+                  onChange={(event) => setHistorySearch(event.target.value)}
+                  placeholder="⌕  Filter by file name..."
+                />
+              </div>
+              <button
+                className="button button-outline history-range-button"
+                type="button"
+                onClick={() => setHistoryRange((current) => (current === '90d' ? 'all' : '90d'))}
+              >
+                {historyRange === '90d' ? 'Last 90 days' : 'All time'}
+              </button>
+            </div>
+
+            <div className="history-table-wrap">
+              {visibleHistory.length ? (
+                <table className="history-table">
+                  <thead>
+                    <tr>
+                      <th>File name</th>
+                      <th>Uploaded on</th>
+                      <th>Size</th>
+                      <th>Status</th>
+                      {canDelete && <th>Action</th>}
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {visibleHistory.map((document) => (
+                      <tr key={document.document_id}>
+                        <td>
+                          <div className="history-file-cell">
+                            <span className="history-file-glyph" aria-hidden="true">▤</span>
+                            <div>
+                              <strong>{document.filename}</strong>
+                              <small>{document.file_type.toUpperCase()}</small>
+                            </div>
+                          </div>
+                        </td>
+                        <td className="history-meta">{formatDate(document.uploaded_at)}</td>
+                        <td className="history-meta">{formatBytes(document.file_size_bytes)}</td>
+                        <td>
+                          <StatusBadge tone={toneForStatus(document.upload_status === 'uploaded' ? document.ingestion_status : 'failed')}>
+                            {document.upload_status === 'uploaded'
+                              ? (document.ingestion_status === 'pending' ? 'Pending ingestion' : document.ingestion_status)
+                              : 'Upload failed'}
+                          </StatusBadge>
+                        </td>
+                        {canDelete && (
+                          <td>
+                            <button
+                              className="icon-button"
+                              type="button"
+                              aria-label={`Retire ${document.filename}`}
+                              onClick={() => void remove(document)}
+                            >
+                              ⌫
+                            </button>
+                          </td>
+                        )}
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              ) : (
+                <div className="empty-state compact">
+                  <p>{olderDocuments.length ? 'No older files match your filter.' : 'No older uploaded files yet.'}</p>
+                </div>
+              )}
+            </div>
+
+            <div className="modal-footer">
+              <span className="muted">
+                Showing {visibleHistory.length} older {visibleHistory.length === 1 ? 'file' : 'files'}
+              </span>
+              <button
+                className="button button-primary"
+                type="button"
+                onClick={() => setHistoryOpen(false)}
+              >
+                Close
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
     </>
   )
 }
