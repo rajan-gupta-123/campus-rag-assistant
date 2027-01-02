@@ -67,6 +67,53 @@ export interface Source {
   chunk_index: number
 }
 
+export interface FeedbackMessageInput {
+  question: string
+  answer: string
+  sources: { document_id: string; filename: string; chunk_index: number }[]
+}
+
+export interface ChatFeedbackInput {
+  hub: HubScope
+  trigger: "clear_chat" | "logout"
+  rating: number
+  tags: string[]
+  comment?: string
+  message_count: number
+  include_chat: boolean
+  messages: FeedbackMessageInput[]
+}
+
+export interface FeedbackRecord {
+  feedback_id: string
+  user_id: string
+  user_name: string
+  user_email: string
+  user_role: string
+  hub_scope: HubScope
+  trigger: "clear_chat" | "logout"
+  rating: number
+  tags: string[]
+  comment: string | null
+  message_count: number
+  include_chat: boolean
+  messages: FeedbackMessageInput[]
+  created_at: string | null
+}
+
+export interface FeedbackSummary {
+  total_count: number
+  average_rating: number
+  low_rating_count: number
+  rating_breakdown: Record<string, number>
+  top_tags: { tag: string; count: number }[]
+}
+
+export interface FeedbackResponse {
+  summary: FeedbackSummary
+  feedback: FeedbackRecord[]
+}
+
 export class ApiError extends Error {
   status: number
 
@@ -151,6 +198,12 @@ export const api = {
       method: "POST",
       body: JSON.stringify({ question, hub }),
     }),
+  submitFeedback: (payload: ChatFeedbackInput) =>
+    request<{ feedback_id: string; message: string }>("/feedback", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
+  feedback: () => request<FeedbackResponse>("/feedback"),
   submitSupport: (topic: string, details: string) =>
     request<{ request_id: string; message: string }>("/support", {
       method: "POST",

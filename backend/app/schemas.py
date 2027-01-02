@@ -41,3 +41,26 @@ class IngestionStartRequest(BaseModel):
 class SupportRequest(BaseModel):
     topic: str = Field(min_length=1, max_length=100)
     details: str = Field(min_length=1, max_length=4000)
+
+
+class FeedbackSource(BaseModel):
+    document_id: str = Field(min_length=1, max_length=64)
+    filename: str = Field(min_length=1, max_length=255)
+    chunk_index: int = Field(ge=0)
+
+
+class FeedbackMessage(BaseModel):
+    question: str = Field(min_length=1, max_length=2000)
+    answer: str = Field(default="", max_length=8000)
+    sources: list[FeedbackSource] = Field(default_factory=list, max_length=20)
+
+
+class ChatFeedbackRequest(BaseModel):
+    hub: HubScope = "personal"
+    trigger: Literal["clear_chat", "logout"]
+    rating: int = Field(ge=1, le=5)
+    tags: list[str] = Field(default_factory=list, max_length=10)
+    comment: str | None = Field(default=None, max_length=1000)
+    message_count: int = Field(ge=0, le=500)
+    include_chat: bool = False
+    messages: list[FeedbackMessage] = Field(default_factory=list, max_length=100)

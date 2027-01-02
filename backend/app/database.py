@@ -43,3 +43,6 @@ def ensure_indexes() -> None:
     )
     database.ingestion_jobs.create_index("active_key", unique=True, sparse=True)
     database.support_requests.create_index([("created_at", DESCENDING)])
+    database.chat_feedback.create_index(
+        [("hub_scope", ASCENDING), ("created_at", DESCENDING)]
+    )
