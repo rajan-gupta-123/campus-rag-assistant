@@ -1,10 +1,21 @@
 import { useCallback, useEffect, useState } from 'react'
 import type { FormEvent } from 'react'
 import { api } from './api'
-import type { User } from './api'
+import type { HubScope, User } from './api'
+import {
+  clearUserSessionStorage,
+  getChatStorageKey,
+  hasAnsweredTurn,
+  hasFeedbackBeenAsked,
+  loadChatHistory,
+  markFeedbackAsked,
+} from './chatSession'
+import type { ChatTurn } from './chatSession'
+import { FeedbackModal } from './components/FeedbackModal'
 import AccountApprovalsPage from './pages/AccountApprovalsPage'
 import AssistantPage from './pages/AssistantPage'
 import DocumentsPage from './pages/DocumentsPage'
+import FeedbackPage from './pages/FeedbackPage'
 import HealthPage from './pages/HealthPage'
 import HubSelectorPage from './pages/HubSelectorPage'
 import IngestionPage from './pages/IngestionPage'
@@ -24,6 +35,7 @@ type Page =
   | 'health'
   | 'personal-support'
   | 'account-approvals'
+  | 'feedback'
   | 'signup'
 
 const pages: Page[] = [
@@ -37,6 +49,7 @@ const pages: Page[] = [
   'health',
   'personal-support',
   'account-approvals',
+  'feedback',
   'signup',
 ]
 
@@ -53,6 +66,7 @@ export default function App() {
   const [loginError, setLoginError] = useState('')
   const [loginBusy, setLoginBusy] = useState(false)
   const [logoutBusy, setLogoutBusy] = useState(false)
+  const [logoutFeedback, setLogoutFeedback] = useState<{ hub: HubScope; turns: ChatTurn[] } | null>(null)
 
   useEffect(() => {
     let active = true
@@ -114,25 +128,35 @@ export default function App() {
     return () => { active = false }
   }, [user, page])
 
-  const onLogout = async () => {
+  const performLogout = async () => {
+    setLogoutFeedback(null)
     setLogoutBusy(true)
     try {
       await api.logout()
     } finally {
-      try {
-        Object.keys(window.sessionStorage)
-          .filter((key) =>
-            key.startsWith('scholarvault.chat.') || key.startsWith('scholarvault.session-uploads.'),
-          )
-          .forEach((key) => window.sessionStorage.removeItem(key))
-      } catch {
-        // Ignore storage errors on sign-out.
-      }
+      clearUserSessionStorage()
       setUser(null)
       setPendingApprovals(0)
       setLogoutBusy(false)
       navigate('login')
     }
+  }
+
+  const onLogout = () => {
+    if (user) {
+      const candidateHubs: HubScope[] = page === 'university-assistant'
+        ? ['university', 'personal']
+        : ['personal', 'university']
+      for (const candidateHub of candidateHubs) {
+        if (hasFeedbackBeenAsked(user.id, candidateHub)) continue
+        const turns = loadChatHistory(getChatStorageKey(user.id, candidateHub))
+        if (hasAnsweredTurn(turns)) {
+          setLogoutFeedback({ hub: candidateHub, turns })
+          return
+        }
+      }
+    }
+    void performLogout()
   }
 
   if (!sessionChecked) {
@@ -159,11 +183,33 @@ export default function App() {
       ]
   const activePage = allowedPages.includes(page) ? page : 'hub'
 
+  const logoutFeedbackModal = logoutFeedback && (
+    <FeedbackModal
+      hub={logoutFeedback.hub}
+      trigger="logout"
+      turns={logoutFeedback.turns}
+      onClose={() => setLogoutFeedback(null)}
+      onSkip={() => {
+        markFeedbackAsked(user.id, logoutFeedback.hub, true)
+        void performLogout()
+      }}
+      onSubmitted={() => {
+        markFeedbackAsked(user.id, logoutFeedback.hub, true)
+        void performLogout()
+      }}
+    />
+  )
+
   if (activePage === 'hub') {
-    return <HubSelectorPage user={user} onSignOut={() => void onLogout()} signingOut={logoutBusy} />
+    return (
+      <>
+        <HubSelectorPage user={user} onSignOut={onLogout} signingOut={logoutBusy} />
+        {logoutFeedbackModal}
+      </>
+    )
   }
 
-  const personalHub = activePage.startsWith('personal-') || activePage === 'account-approvals'
+  const personalHub = activePage.startsWith('personal-') || activePage === 'account-approvals' || activePage === 'feedback'
   const navigation: { id: Page; label: string; icon: string }[] = personalHub
     ? [
         { id: 'personal-documents', label: 'Personal Study Hub', icon: '⇧' },
@@ -173,6 +219,7 @@ export default function App() {
           ? [
               { id: 'health' as Page, label: 'System Health', icon: '⌁' },
               { id: 'account-approvals' as Page, label: 'Account Approvals', icon: '✓' },
+              { id: 'feedback' as Page, label: 'Feedback', icon: '★' },
             ]
           : [{ id: 'personal-support' as Page, label: 'Help & Support', icon: '◉' }]),
       ]
@@ -183,6 +230,7 @@ export default function App() {
           { id: 'university-ingestion', label: 'RAG Ingestion', icon: '⌘' },
           { id: 'university-assistant', label: 'AI Assistant', icon: '▣' },
           { id: 'account-approvals', label: 'Account Approvals', icon: '✓' },
+          { id: 'feedback', label: 'Feedback', icon: '★' },
         ]
       : [
           { id: 'university-assistant', label: 'AI Assistant', icon: '▣' },
@@ -243,6 +291,7 @@ export default function App() {
         {activePage === 'account-approvals' && admin && (
           <AccountApprovalsPage onPendingCountChange={setPendingApprovals} />
         )}
+        {activePage === 'feedback' && admin && <FeedbackPage />}
         {activePage === 'personal-documents' && (
           <DocumentsPage
             key={`${user.id}:personal-documents`}
@@ -266,6 +315,7 @@ export default function App() {
         {activePage === 'health' && admin && <HealthPage />}
         {activePage === 'personal-support' && <SupportPage />}
       </main>
+      {logoutFeedbackModal}
     </div>
   )
 }

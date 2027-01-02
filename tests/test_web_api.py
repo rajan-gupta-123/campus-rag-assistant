@@ -19,6 +19,7 @@ from backend.app.api import account_approvals as approval_routes
 from backend.app.api import auth as auth_routes
 from backend.app.api import chat as chat_routes
 from backend.app.api import documents as document_routes
+from backend.app.api import feedback as feedback_routes
 from backend.app.api import health as health_routes
 from backend.app.api import ingestion as ingestion_routes
 from backend.app.dependencies import current_user
@@ -72,6 +73,7 @@ class FakeDatabase:
     def __init__(self, user=None, documents=None):
         self.users = FakeCollection(user=user)
         self.documents = FakeCollection(results=documents)
+        self.chat_feedback = FakeCollection()
 
 
 def matches_query(document, query):
@@ -834,6 +836,144 @@ class WebApiTests(unittest.TestCase):
 
         self.assertIn("do not contain enough information", response.json()["answer"])
         self.assertEqual(response.json()["sources"], [])
+
+    def test_feedback_stores_user_snapshot_and_respects_include_chat(self):
+        database = FakeDatabase()
+        user_id = ObjectId()
+        user = {
+            "_id": user_id,
+            "name": "Rajan Gupta",
+            "email": "rajan@example.test",
+            "role": "employee",
+        }
+        sample_message = {
+            "question": "What is the hostel deposit?",
+            "answer": "INR 4,000 [S1]",
+            "sources": [{"document_id": "doc-1", "filename": "fees.docx", "chunk_index": 2}],
+        }
+        with patch.object(feedback_routes, "get_database", return_value=database):
+            web.app.dependency_overrides[current_user] = lambda: user
+            response = self.client.post(
+                "/api/v1/feedback",
+                json={
+                    "hub": "university",
+                    "trigger": "clear_chat",
+                    "rating": 4,
+                    "tags": ["Accurate", "  "],
+                    "comment": "  Helpful citations  ",
+                    "message_count": 2,
+                    "include_chat": True,
+                    "messages": [sample_message],
+                },
+            )
+            self.assertEqual(response.status_code, 201)
+            stored = database.chat_feedback.inserted
+            self.assertEqual(stored["user_id"], user_id)
+            self.assertEqual(stored["user_name"], "Rajan Gupta")
+            self.assertEqual(stored["user_email"], "rajan@example.test")
+            self.assertEqual(stored["user_role"], "employee")
+            self.assertEqual(stored["tags"], ["Accurate"])
+            self.assertEqual(stored["comment"], "Helpful citations")
+            self.assertEqual(len(stored["messages"]), 1)
+
+            opt_out = self.client.post(
+                "/api/v1/feedback",
+                json={
+                    "hub": "personal",
+                    "trigger": "logout",
+                    "rating": 2,
+                    "tags": ["Missing detail"],
+                    "message_count": 2,
+                    "include_chat": False,
+                    "messages": [sample_message],
+                },
+            )
+            self.assertEqual(opt_out.status_code, 201)
+            self.assertEqual(database.chat_feedback.inserted["messages"], [])
+
+            invalid = self.client.post(
+                "/api/v1/feedback",
+                json={
+                    "hub": "personal",
+                    "trigger": "clear_chat",
+                    "rating": 6,
+                    "message_count": 2,
+                },
+            )
+            self.assertEqual(invalid.status_code, 422)
+
+    def test_feedback_requires_authentication(self):
+        response = self.client.post(
+            "/api/v1/feedback",
+            json={
+                "hub": "personal",
+                "trigger": "clear_chat",
+                "rating": 5,
+                "message_count": 2,
+            },
+        )
+        self.assertEqual(response.status_code, 401)
+
+    def test_feedback_list_is_admin_only_and_returns_summary(self):
+        now = datetime.now(timezone.utc)
+        database = FakeDatabase()
+        database.chat_feedback.results = [
+            {
+                "_id": ObjectId(),
+                "user_id": ObjectId(),
+                "user_name": "Rajan Gupta",
+                "user_email": "rajan@example.test",
+                "user_role": "employee",
+                "hub_scope": "university",
+                "trigger": "clear_chat",
+                "rating": 2,
+                "tags": ["Missing detail"],
+                "comment": "Missed fee update.",
+                "message_count": 2,
+                "include_chat": True,
+                "messages": [{"question": "Fee?", "answer": "Old fee", "sources": []}],
+                "created_at": now,
+            },
+            {
+                "_id": ObjectId(),
+                "user_id": ObjectId(),
+                "user_name": "Maya Patel",
+                "user_email": "maya@example.test",
+                "user_role": "employee",
+                "hub_scope": "personal",
+                "trigger": "logout",
+                "rating": 5,
+                "tags": ["Accurate", "Missing detail"],
+                "comment": "Great!",
+                "message_count": 4,
+                "include_chat": False,
+                "messages": [{"question": "Private", "answer": "Secret", "sources": []}],
+                "created_at": now,
+            },
+        ]
+        with patch.object(feedback_routes, "get_database", return_value=database):
+            web.app.dependency_overrides[current_user] = lambda: {
+                "_id": ObjectId(),
+                "role": "employee",
+            }
+            denied = self.client.get("/api/v1/feedback")
+            self.assertEqual(denied.status_code, 403)
+
+            web.app.dependency_overrides[current_user] = lambda: {
+                "_id": ObjectId(),
+                "role": "admin",
+            }
+            allowed = self.client.get("/api/v1/feedback")
+            self.assertEqual(allowed.status_code, 200)
+            body = allowed.json()
+            self.assertEqual(body["summary"]["total_count"], 2)
+            self.assertEqual(body["summary"]["average_rating"], 3.5)
+            self.assertEqual(body["summary"]["low_rating_count"], 1)
+            self.assertEqual(body["summary"]["rating_breakdown"]["2"], 1)
+            self.assertEqual(body["summary"]["rating_breakdown"]["5"], 1)
+            self.assertEqual(body["summary"]["top_tags"][0]["tag"], "Missing detail")
+            self.assertEqual(len(body["feedback"][0]["messages"]), 1)
+            self.assertEqual(body["feedback"][1]["messages"], [])
 
 
 if __name__ == "__main__":

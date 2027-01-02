@@ -2,18 +2,18 @@ import { useEffect, useRef, useState } from 'react'
 import type { FormEvent } from 'react'
 import { api } from '../api'
 import type { HubScope, Source } from '../api'
+import {
+  getChatStorageKey,
+  hasAnsweredTurn,
+  hasFeedbackBeenAsked,
+  loadChatHistory,
+  markFeedbackAsked,
+  saveChatHistory,
+} from '../chatSession'
+import type { ChatTurn } from '../chatSession'
+import { FeedbackModal } from '../components/FeedbackModal'
 import { PageHeading } from '../components/PageHeading'
 import { StatusBadge } from '../components/StatusBadge'
-
-interface ChatTurn {
-  id: string
-  question: string
-  createdAt?: number
-  answer?: string
-  sources?: Source[]
-  responseTimeMs?: number
-  error?: string
-}
 
 const STARTER_PROMPTS: Record<HubScope, string[]> = {
   personal: [
@@ -26,40 +26,6 @@ const STARTER_PROMPTS: Record<HubScope, string[]> = {
     'Summarize the latest university notice or guidelines',
     'Are there any exam or submission deadlines mentioned?',
   ],
-}
-
-function getStorageKey(userId: string, hub: HubScope): string {
-  return `scholarvault.chat.${userId}.${hub}`
-}
-
-function loadHistory(storageKey: string): ChatTurn[] {
-  try {
-    const raw = window.sessionStorage.getItem(storageKey)
-    if (!raw) return []
-    const parsed: unknown = JSON.parse(raw)
-    if (!Array.isArray(parsed)) return []
-    return parsed.filter(
-      (item): item is ChatTurn =>
-        typeof item === 'object' &&
-        item !== null &&
-        typeof item.id === 'string' &&
-        typeof item.question === 'string',
-    )
-  } catch {
-    return []
-  }
-}
-
-function saveHistory(storageKey: string, turns: ChatTurn[]): void {
-  try {
-    if (turns.length === 0) {
-      window.sessionStorage.removeItem(storageKey)
-    } else {
-      window.sessionStorage.setItem(storageKey, JSON.stringify(turns))
-    }
-  } catch {
-    // Ignore storage quota or privacy-mode errors.
-  }
 }
 
 function getGreeting(userName: string): string {
@@ -106,17 +72,20 @@ export default function AssistantPage({
   userId: string
   userName: string
 }) {
-  const storageKey = getStorageKey(userId, hub)
+  const storageKey = getChatStorageKey(userId, hub)
   const [question, setQuestion] = useState('')
-  const [turns, setTurns] = useState<ChatTurn[]>(() => loadHistory(storageKey))
+  const [turns, setTurns] = useState<ChatTurn[]>(() => loadChatHistory(storageKey))
   const [busy, setBusy] = useState(false)
   const [copiedId, setCopiedId] = useState<string | null>(null)
   const [showScrollButton, setShowScrollButton] = useState(false)
+  const [feedbackOpen, setFeedbackOpen] = useState(false)
+  const [feedbackNotice, setFeedbackNotice] = useState('')
   const scrollContainerRef = useRef<HTMLDivElement | null>(null)
   const endRef = useRef<HTMLDivElement | null>(null)
   const inputRef = useRef<HTMLInputElement | null>(null)
   const activeKeyRef = useRef(storageKey)
   const copiedTimerRef = useRef<number | null>(null)
+  const noticeTimerRef = useRef<number | null>(null)
 
   useEffect(() => {
     activeKeyRef.current = storageKey
@@ -124,6 +93,9 @@ export default function AssistantPage({
     return () => {
       if (copiedTimerRef.current !== null) {
         window.clearTimeout(copiedTimerRef.current)
+      }
+      if (noticeTimerRef.current !== null) {
+        window.clearTimeout(noticeTimerRef.current)
       }
     }
   }, [storageKey])
@@ -155,7 +127,7 @@ export default function AssistantPage({
     setBusy(true)
     setTurns((previous) => {
       const next = [...previous, pendingTurn]
-      saveHistory(requestKey, next)
+      saveChatHistory(requestKey, next)
       return next
     })
 
@@ -173,7 +145,7 @@ export default function AssistantPage({
               }
             : turn,
         )
-        saveHistory(requestKey, next)
+        saveChatHistory(requestKey, next)
         return next
       })
     } catch (reason) {
@@ -185,7 +157,7 @@ export default function AssistantPage({
         const next = previous.map((turn) =>
           turn.id === turnId ? { ...turn, error: message } : turn,
         )
-        saveHistory(requestKey, next)
+        saveChatHistory(requestKey, next)
         return next
       })
     } finally {
@@ -214,13 +186,30 @@ export default function AssistantPage({
     }
   }
 
-  const clearChat = () => {
+  const performClearChat = (notice?: string) => {
     setTurns([])
     setQuestion('')
     setCopiedId(null)
     setShowScrollButton(false)
-    saveHistory(storageKey, [])
+    setFeedbackOpen(false)
+    saveChatHistory(storageKey, [])
+    markFeedbackAsked(userId, hub, false)
+    if (notice) {
+      setFeedbackNotice(notice)
+      if (noticeTimerRef.current !== null) {
+        window.clearTimeout(noticeTimerRef.current)
+      }
+      noticeTimerRef.current = window.setTimeout(() => setFeedbackNotice(''), 3000)
+    }
     inputRef.current?.focus()
+  }
+
+  const clearChat = () => {
+    if (hasAnsweredTurn(turns) && !hasFeedbackBeenAsked(userId, hub)) {
+      setFeedbackOpen(true)
+      return
+    }
+    performClearChat()
   }
 
   return (
@@ -243,6 +232,7 @@ export default function AssistantPage({
           </button>
         </div>
       </PageHeading>
+      {feedbackNotice && <p className="inline-success" role="status">{feedbackNotice}</p>}
       <div className="assistant-viewport">
         <div
           className="assistant-body"
@@ -350,6 +340,22 @@ export default function AssistantPage({
         </button>
       </form>
       <p className="composer-hint">Answers are grounded strictly in indexed documents · Press Enter to send</p>
+      {feedbackOpen && (
+        <FeedbackModal
+          hub={hub}
+          trigger="clear_chat"
+          turns={turns}
+          onClose={() => setFeedbackOpen(false)}
+          onSkip={() => {
+            markFeedbackAsked(userId, hub, true)
+            performClearChat()
+          }}
+          onSubmitted={() => {
+            markFeedbackAsked(userId, hub, true)
+            performClearChat('Thanks for your feedback!')
+          }}
+        />
+      )}
     </section>
   )
 }
